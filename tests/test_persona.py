@@ -1,0 +1,328 @@
+"""
+キャラ定義のチェック(app/persona.py)のテスト。
+
+実行方法(プロジェクト直下で):pytest
+"""
+
+from __future__ import annotations
+
+import shutil
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from app import config
+from app.persona import PersonaError, load_personas
+
+
+def problems_of(personas_dir: Path, **kwargs) -> list[str]:
+    """読み込みが失敗することを確かめ、見つかった問題の一覧を返す。"""
+    with pytest.raises(PersonaError) as excinfo:
+        load_personas(personas_dir, **kwargs)
+    return excinfo.value.problems
+
+
+# ------------------------------------------------------------
+# 正しく読み込めるとき
+# ------------------------------------------------------------
+
+
+def test_正しいキャラを名前順に読み込める(personas_dir, make_persona):
+    make_persona("bob")
+    make_persona("alice")
+
+    result = load_personas(personas_dir)
+
+    assert [p.id for p in result.personas] == ["alice", "bob"]
+    alice = result.personas[0]
+    assert alice.command_name == "ask_alice"
+    assert alice.embed_color == 0x123ABC
+    assert alice.messages.error == "エラー"
+    assert alice.voice.speaker_id == 1
+    assert alice.avatar_path is None
+    assert result.warnings == []
+
+
+def test_アンダースコアで始まるフォルダは読み込まない(personas_dir, make_persona):
+    make_persona("alice")
+    (personas_dir / "_template").mkdir()  # persona.toml がなくてもエラーにならない
+
+    result = load_personas(personas_dir)
+
+    assert [p.id for p in result.personas] == ["alice"]
+
+
+def test_無効にしたキャラは読み込まない(personas_dir, make_persona):
+    make_persona("alice")
+    make_persona("bob", remove=["introduction"])  # 無効にしたキャラは、中身に問題があっても無視する
+
+    result = load_personas(personas_dir, disabled_ids=["bob"])
+
+    assert [p.id for p in result.personas] == ["alice"]
+
+
+def test_存在しないキャラを無効にすると警告だけ出る(personas_dir, make_persona):
+    make_persona("alice")
+
+    result = load_personas(personas_dir, disabled_ids=["nobody"])
+
+    assert [p.id for p in result.personas] == ["alice"]
+    assert len(result.warnings) == 1
+    assert '"nobody"' in result.warnings[0]
+
+
+def test_アイコン画像があれば読み込める(personas_dir, make_persona):
+    folder = make_persona("alice", change={"avatar": "avatar.png"})
+    (folder / "avatar.png").write_bytes(b"dummy")
+
+    result = load_personas(personas_dir)
+
+    assert result.personas[0].avatar_path == folder / "avatar.png"
+
+
+# ------------------------------------------------------------
+# 問題があるとき
+# ------------------------------------------------------------
+
+
+def test_必須項目がないとエラー(personas_dir, make_persona):
+    make_persona("alice", remove=["max_chars_voice"])
+
+    problems = problems_of(personas_dir)
+
+    assert problems == ['personas/alice/persona.toml: 必須項目 "max_chars_voice" がありません']
+
+
+def test_表の中の必須項目がないとエラー(personas_dir, make_persona):
+    make_persona("alice", remove=["messages.cooldown"])
+
+    problems = problems_of(personas_dir)
+
+    assert problems == ['personas/alice/persona.toml: 必須項目 "messages.cooldown" がありません']
+
+
+def test_表そのものがないとエラー(personas_dir, make_persona):
+    make_persona("alice", remove=["voice"])
+
+    problems = problems_of(personas_dir)
+
+    assert problems == ["personas/alice/persona.toml: 必須の表 [voice] がありません"]
+
+
+def test_問題は1件目で止めずに全キャラ分まとめて出る(personas_dir, make_persona):
+    make_persona("alice", remove=["introduction", "second_person"])
+    make_persona("bob", remove=["max_chars_voice"])
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 3
+    assert any("alice" in p and "introduction" in p for p in problems)
+    assert any("alice" in p and "second_person" in p for p in problems)
+    assert any("bob" in p and "max_chars_voice" in p for p in problems)
+
+
+def test_エラー表示の形(personas_dir, make_persona):
+    make_persona("alice", remove=["max_chars_voice"])
+
+    with pytest.raises(PersonaError) as excinfo:
+        load_personas(personas_dir)
+
+    assert excinfo.value.report() == (
+        "[キャラ定義エラー] 1 件の問題があります。修正してから起動し直してください。\n"
+        '  - personas/alice/persona.toml: 必須項目 "max_chars_voice" がありません'
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("display_name", 123, '"display_name" は文字列で書いてください(今は 整数)'),
+        ("max_chars_text", "300", '"max_chars_text" は整数で書いてください(今は 文字列)'),
+        ("max_chars_text", True, '"max_chars_text" は整数で書いてください(今は true/false)'),
+        ("max_chars_voice", 0, '"max_chars_voice" は 1 以上にしてください(今は 0)'),
+        ("system_prompt", "   ", '"system_prompt" が空です'),
+    ],
+)
+def test_型や値の間違いはエラー(personas_dir, make_persona, key, value, expected):
+    make_persona("alice", change={key: value})
+
+    problems = problems_of(personas_dir)
+
+    assert problems == [f"personas/alice/persona.toml: {expected}"]
+
+
+def test_idとフォルダ名が違うとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"id": "bob"})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert 'id "bob" がフォルダ名 "alice" と一致しません' in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("command_name", "expected"),
+    [
+        ("Ask-Onee", "に大文字が含まれています"),
+        ("ask alice", "に使えない文字が含まれています"),
+        ("ask_ありす", "に使えない文字が含まれています"),
+        ("a" * 33, "が長すぎます(32 文字以内、今は 33 文字)"),
+    ],
+)
+def test_コマンド名のルール違反はエラー(personas_dir, make_persona, command_name, expected):
+    make_persona("alice", change={"command_name": command_name})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert expected in problems[0]
+
+
+def test_コマンド名は32文字ちょうどならよい(personas_dir, make_persona):
+    make_persona("alice", change={"command_name": "a" * 32})
+
+    assert load_personas(personas_dir).personas[0].command_name == "a" * 32
+
+
+def test_キャラ同士でコマンド名が重複するとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"command_name": "ask_same"})
+    make_persona("bob", change={"command_name": "ask_same"})
+
+    problems = problems_of(personas_dir)
+
+    assert problems == ['command_name "ask_same" が複数のキャラで使われています:alice, bob']
+
+
+def test_キャラ同士で表示名が重複するとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"display_name": "同じ名前"})
+    make_persona("bob", change={"display_name": "同じ名前"})
+
+    problems = problems_of(personas_dir)
+
+    assert problems == ['display_name "同じ名前" が複数のキャラで使われています:alice, bob']
+
+
+def test_無効にしたキャラとは表示名が同じでもよい(personas_dir, make_persona):
+    make_persona("alice", change={"display_name": "同じ名前"})
+    make_persona("bob", change={"display_name": "同じ名前"})
+
+    result = load_personas(personas_dir, disabled_ids=["bob"])
+
+    assert [p.id for p in result.personas] == ["alice"]
+
+
+@pytest.mark.parametrize("reserved", ["characters", "join", "leave"])
+def test_共通コマンドと同じ名前はエラー(personas_dir, make_persona, reserved):
+    make_persona("alice", change={"command_name": reserved})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "ボット共通のコマンド名なので使えません" in problems[0]
+
+
+def test_説明文が100文字を超えるとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"command_description": "あ" * 101})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "100 文字以内、今は 101 文字" in problems[0]
+
+
+def test_説明文は100文字ちょうどならよい(personas_dir, make_persona):
+    make_persona("alice", change={"command_description": "あ" * 100})
+
+    load_personas(personas_dir)  # エラーにならなければ成功
+
+
+@pytest.mark.parametrize("color", ["FF6699", "#FF669", "#GG6699", "red"])
+def test_テーマカラーの形式が違うとエラー(personas_dir, make_persona, color):
+    make_persona("alice", change={"embed_color": color})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "embed_color" in problems[0]
+
+
+def test_音声の文字数がテキストより多いとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"max_chars_text": 100, "max_chars_voice": 200})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "max_chars_voice (200) は max_chars_text (100) 以下にしてください" in problems[0]
+
+
+def test_アイコン画像のファイルがないとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"avatar": "avatar.png"})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert '"avatar.png" が personas/alice/ にありません' in problems[0]
+
+
+def test_アイコン画像にフォルダ名を含めるとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"avatar": "../secret.png"})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "ファイル名だけを書いてください" in problems[0]
+
+
+def test_TOMLの書き方の誤りはエラー(personas_dir, make_persona):
+    make_persona("alice")
+    (personas_dir / "bob").mkdir()
+    (personas_dir / "bob" / "persona.toml").write_text('id = "bob\n', encoding="utf-8")  # " の閉じ忘れ
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert problems[0].startswith("personas/bob/persona.toml: TOML の書き方に誤りがあります")
+
+
+def test_persona_tomlがないフォルダはエラー(personas_dir, make_persona):
+    make_persona("alice")
+    (personas_dir / "bob").mkdir()
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "personas/bob/persona.toml: ファイルがありません" in problems[0]
+
+
+def test_有効なキャラが0人ならエラー(personas_dir, make_persona):
+    make_persona("alice")
+
+    problems = problems_of(personas_dir, disabled_ids=["alice"])
+
+    assert len(problems) == 1
+    assert "有効なキャラが 1 人もいません" in problems[0]
+
+
+# ------------------------------------------------------------
+# 本物のファイルの確認
+# ------------------------------------------------------------
+
+
+def test_本物のpersonasフォルダのキャラが全員読み込める():
+    """personas/ のキャラを書き換えたときに、間違いがないかをこのテストで確かめられる。"""
+    result = load_personas(config.PERSONAS_DIR)
+
+    assert len(result.personas) >= 1
+
+
+def test_ひな形をコピーするとそのまま読み込める(personas_dir):
+    """_template/persona.toml が、コピーしただけで正しいキャラ定義になっていることを確かめる。"""
+    template = config.PERSONAS_DIR / "_template" / "persona.toml"
+    template_id = tomllib.loads(template.read_text(encoding="utf-8"))["id"]
+    (personas_dir / template_id).mkdir()
+    shutil.copy(template, personas_dir / template_id / "persona.toml")
+
+    result = load_personas(personas_dir)
+
+    assert [p.id for p in result.personas] == [template_id]

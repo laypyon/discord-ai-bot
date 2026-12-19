@@ -1,0 +1,199 @@
+"""
+会話の履歴(チャンネルの直近のメッセージ)を読み、Gemini に渡す形に整える。
+
+- 人どうしの会話も含めて、流れに沿った回答をさせるために使う。
+- ボット自身の回答は、Embed の名前欄(author)の表示名で「どのキャラの発言か」を見分ける。
+  分からないとき(表示名を変えた、キャラを消したなど)は「(ボット)」とする。
+- スラッシュコマンドの質問文はチャンネルに残らないので、回答の Embed の先頭に載せた
+  引用(> ○○さん:質問)から取り出す。引用を作る関数もここに置き、作る側と読む側で形をそろえる。
+- 読めなかったとき(権限がないなど)は、履歴なしで答える。ボットは落とさない。
+
+このファイルには、キャラ固有の言葉(口調やセリフ)を書かないこと。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+import discord
+
+from app.config import HistorySettings
+
+log = logging.getLogger(__name__)
+
+# 引用の 1 行目の、名前と質問の区切り(例:「> 山田さん:質問」)
+_ASKER_SUFFIX = "さん:"
+_QUOTE_PREFIX = "> "
+
+# キャラの回答かどうか分からないボットの発言に付けるラベル
+UNKNOWN_BOT_LABEL = "(ボット)"
+
+# 「考え中」の表示や空のメッセージなどを除くと N 件に足りなくなることがあるので、
+# 多めに読んでおく倍率(N=5 なら 15 件まで読む)
+_FETCH_MULTIPLIER = 3
+
+
+@dataclass(frozen=True)
+class HistoryLine:
+    """履歴の 1 行。speaker は表示名(ユーザー名またはキャラの表示名)。"""
+
+    speaker: str
+    text: str
+
+
+# ------------------------------------------------------------
+# 質問の引用(回答の Embed の先頭に載せる部分)
+# ------------------------------------------------------------
+
+
+def format_question_quote(asker_name: str, question: str) -> str:
+    """
+    回答の先頭に載せる、質問の引用を作る。例:
+        > 山田さん:今日の天気は？
+    質問が複数行でも引用の外に出ないよう、すべての行の先頭に「> 」を付ける。
+    """
+    lines = question.strip().splitlines() or [""]
+    quoted = [f"{_QUOTE_PREFIX}{asker_name}{_ASKER_SUFFIX}{lines[0]}"]
+    quoted += [f"{_QUOTE_PREFIX}{line}" for line in lines[1:]]
+    return "\n".join(quoted)
+
+
+def parse_answer_body(body: str) -> tuple[str | None, str | None, str]:
+    """
+    回答の Embed の本文を、(質問者名, 質問, 回答) に分ける。
+    引用がなければ (None, None, 本文全体) を返す。
+    """
+    lines = body.splitlines()
+    quote_lines: list[str] = []
+    while lines and lines[0].startswith(">"):
+        # 「> 」の後ろを取り出す(空の行は「>」だけのこともある)
+        quote_lines.append(lines.pop(0)[1:].removeprefix(" "))
+    answer = "\n".join(lines).strip()
+    if not quote_lines:
+        return None, None, answer
+
+    first = quote_lines[0]
+    asker, sep, first_question = first.partition(_ASKER_SUFFIX)
+    if not sep:
+        # 形が違う引用(手で書いた引用など)は、質問者が分からないので本文として扱う
+        return None, None, body.strip()
+    question = "\n".join([first_question] + quote_lines[1:]).strip()
+    return asker, question, answer
+
+
+# ------------------------------------------------------------
+# メッセージ 1 件を履歴の行にする
+# ------------------------------------------------------------
+
+
+def shorten(text: str, max_chars: int) -> str:
+    """1 件あたりの長さの上限で切り詰める(長文の貼り付けで無料枠を使い切らないため)。"""
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1] + "…"
+
+
+def message_to_lines(
+    message: Any, bot_user_id: int, persona_names: set[str], max_chars: int
+) -> list[HistoryLine]:
+    """
+    Discord のメッセージ 1 件を、履歴の行に変える。使わないメッセージなら空のリストを返す。
+    ボットの回答 1 件からは「質問者の質問」と「キャラの回答」の 2 行ができる。
+    """
+    # 参加・ピン留めなどのお知らせ(システムメッセージ)と、「考え中」の表示は使わない
+    if message.is_system() or message.flags.loading:
+        return []
+
+    if message.author.id != bot_user_id:
+        # 人(や他のボット)の発言。clean_content はメンションを「@名前」の形にした本文
+        text = message.clean_content.strip()
+        if not text:
+            return []
+        return [HistoryLine(message.author.display_name, shorten(text, max_chars))]
+
+    # --- このボット自身の発言 ---
+    lines: list[HistoryLine] = []
+    for embed in message.embeds:
+        if not embed.description:
+            continue
+        speaker = embed.author.name if embed.author.name in persona_names else UNKNOWN_BOT_LABEL
+        asker, question, answer = parse_answer_body(embed.description)
+        if asker and question:
+            lines.append(HistoryLine(asker, shorten(question, max_chars)))
+        if answer:
+            lines.append(HistoryLine(speaker, shorten(answer, max_chars)))
+    # Embed ではなく普通の文で送った発言(今は使っていないが、念のため)
+    if message.content.strip():
+        lines.append(HistoryLine(UNKNOWN_BOT_LABEL, shorten(message.clean_content, max_chars)))
+    # 読み上げのクレジット(Embed のフッター)は会話ではないので使わない
+    return lines
+
+
+def looks_unreadable(message: Any, bot_user_id: int) -> bool:
+    """
+    人の発言なのに本文も添付も何もない = Message Content Intent がなく本文を読めていない可能性が高い。
+    (Discord では、本文も添付もスタンプもないメッセージは送れないため)
+    """
+    if message.author.id == bot_user_id or message.is_system():
+        return False
+    return not (message.content or message.attachments or message.stickers or message.embeds or message.poll)
+
+
+# ------------------------------------------------------------
+# チャンネルから読む
+# ------------------------------------------------------------
+
+
+async def fetch_history(
+    channel: Any, bot_user_id: int, persona_names: Iterable[str], settings: HistorySettings
+) -> list[HistoryLine]:
+    """
+    チャンネルの直近のメッセージを最大 settings.max_messages 件読み、古い順の履歴の行にして返す。
+    読めなかったときは空のリストを返す(ボットは落とさず、ログに記録する)。
+    """
+    if settings.max_messages == 0:
+        return []
+    if channel is None or not hasattr(channel, "history"):
+        log.info("このチャンネルでは履歴を読めないので、履歴なしで答えます")
+        return []
+
+    names = set(persona_names)
+    picked: list[list[HistoryLine]] = []  # 新しい順。メッセージ 1 件ごとに行のリスト
+    unreadable = 0
+    try:
+        async for message in channel.history(limit=settings.max_messages * _FETCH_MULTIPLIER):
+            if looks_unreadable(message, bot_user_id):
+                unreadable += 1
+                continue
+            lines = message_to_lines(message, bot_user_id, names, settings.max_chars_per_message)
+            if lines:
+                picked.append(lines)
+            if len(picked) >= settings.max_messages:
+                break
+    except discord.Forbidden:
+        log.warning(
+            "チャンネル「%s」の履歴を読む権限がないため、履歴なしで答えます(ボットに「メッセージ履歴を読む」権限を与えてください)",
+            getattr(channel, "name", "?"),
+        )
+        return []
+    except discord.HTTPException:
+        log.exception("チャンネルの履歴を読めなかったため、履歴なしで答えます")
+        return []
+
+    if unreadable:
+        log.warning(
+            "本文が読めないメッセージが %d 件ありました。Developer Portal で Message Content Intent が ON になっているか確認してください",
+            unreadable,
+        )
+
+    # 古い順に並べ直して、1 つのリストにする
+    return [line for lines in reversed(picked) for line in lines]
+
+
+def format_history(lines: list[HistoryLine]) -> str:
+    """履歴の行を「[表示名] 発言」の形の文章にする。"""
+    return "\n".join(f"[{line.speaker}] {line.text}" for line in lines)

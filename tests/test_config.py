@@ -1,0 +1,171 @@
+"""
+設定の読み込み(app/config.py)のテスト。
+
+.env のテストでは、一時フォルダに「dummy」などの仮の値を書いたファイルを作って確かめる。
+本物の .env は読まない。
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from app import config
+from app.config import ConfigError, load_secrets, load_settings
+
+# ------------------------------------------------------------
+# .env
+# ------------------------------------------------------------
+
+
+def test_envから値を読める(tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text(
+        "# コメント行\n"
+        "DISCORD_BOT_TOKEN=dummy-token\n"
+        '\nGEMINI_API_KEY = "dummy-key"\n',
+        encoding="utf-8",
+    )
+
+    secrets = load_secrets(env)
+
+    assert secrets.discord_bot_token == "dummy-token"
+    assert secrets.gemini_api_key == "dummy-key"
+
+
+def test_値はprintしても表示されない(tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=dummy-token\nGEMINI_API_KEY=dummy-key\n", encoding="utf-8")
+
+    text = repr(load_secrets(env))
+
+    assert "dummy-token" not in text
+    assert "dummy-key" not in text
+
+
+def test_envファイルがないとエラー(tmp_path: Path):
+    with pytest.raises(ConfigError) as excinfo:
+        load_secrets(tmp_path / ".env")
+
+    assert len(excinfo.value.problems) == 1
+    assert "`.env` ファイルがありません" in excinfo.value.problems[0]
+
+
+def test_envの値が空ならすべての項目をエラーにする(tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=\nGEMINI_API_KEY=   \n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_secrets(env)
+
+    assert excinfo.value.problems == [
+        "`.env` の DISCORD_BOT_TOKEN が設定されていません",
+        "`.env` の GEMINI_API_KEY が設定されていません",
+    ]
+
+
+# ------------------------------------------------------------
+# settings.toml
+# ------------------------------------------------------------
+
+
+def test_本物のsettings_tomlが読み込める():
+    settings = load_settings(config.SETTINGS_PATH)
+
+    assert settings.gemini.model  # モデル名が空でない
+
+
+def _write_settings(tmp_path: Path, old: str, new: str) -> Path:
+    """本物の settings.toml をコピーし、一部を書き換えたものを作る。"""
+    path = tmp_path / "settings.toml"
+    shutil.copy(config.SETTINGS_PATH, path)
+    text = path.read_text(encoding="utf-8")
+    assert old in text, f"settings.toml に {old!r} が見つかりません(テストの前提が変わった)"
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    return path
+
+
+def test_settingsの問題はまとめて出る(tmp_path: Path):
+    path = _write_settings(tmp_path, "max_messages = 5", 'max_messages = "5"')
+    text = path.read_text(encoding="utf-8").replace('model = "', 'model_typo = "')
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert excinfo.value.problems == [
+        'settings.toml: [history] の "max_messages" は整数で書いてください(今は 文字列)',
+        'settings.toml: [gemini] の "model" がありません',
+    ]
+
+
+def test_settingsのタイムアウトが0ならエラー(tmp_path: Path):
+    path = _write_settings(tmp_path, "timeout_seconds = 30", "timeout_seconds = 0")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert excinfo.value.problems == ['settings.toml: [gemini] の "timeout_seconds" は 0 より大きくしてください(今は 0)']
+
+
+def test_質問文の最大文字数はDiscordの上限6000まで(tmp_path: Path):
+    path = _write_settings(tmp_path, "max_question_chars = 500", "max_question_chars = 6001")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert excinfo.value.problems == ['settings.toml: [limits] の "max_question_chars" は 6000 以下にしてください(今は 6001)']
+
+
+def test_settingsの書き方の誤りはエラー(tmp_path: Path):
+    path = tmp_path / "settings.toml"
+    path.write_text("[bot\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert "settings.toml の書き方に誤りがあります" in excinfo.value.problems[0]
+
+
+def test_thinking_levelの打ち間違いはエラー(tmp_path: Path):
+    path = _write_settings(tmp_path, 'thinking_level = "low"', 'thinking_level = "lo"')
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert len(excinfo.value.problems) == 1
+    assert '"thinking_level" "lo" は使えません' in excinfo.value.problems[0]
+
+
+def test_予備のモデルを読める():
+    settings = load_settings(config.SETTINGS_PATH)
+
+    assert settings.gemini.models_in_order[0] == settings.gemini.model
+
+
+def test_予備のモデルは空のリストでもよい(tmp_path: Path):
+    path = _write_settings(tmp_path, 'fallback_models = ["gemini-3.6-flash"]', "fallback_models = []")
+
+    settings = load_settings(path)
+
+    assert settings.gemini.models_in_order == (settings.gemini.model,)
+
+
+def test_予備のモデルの書き方の誤りはエラー(tmp_path: Path):
+    path = _write_settings(tmp_path, 'fallback_models = ["gemini-3.6-flash"]', 'fallback_models = "gemini-3.6-flash"')
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert '"fallback_models" は文字列の配列で書いてください' in excinfo.value.problems[0]
+
+
+def test_ログを残す日数は1日以上(tmp_path: Path):
+    path = _write_settings(tmp_path, "keep_days = 14", "keep_days = 0")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert excinfo.value.problems == ['settings.toml: [logs] の "keep_days" は 1 以上にしてください(今は 0)']

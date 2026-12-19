@@ -1,0 +1,17 @@
+# このボットが使うライブラリの一覧です。
+# 動作を安定させるため、バージョンを固定しています(2026-12-20 時点の最新版)。
+# インストール: pip install -r requirements.txt
+
+# Discord ボット本体。[voice] を付けると、ボイスチャット用の部品
+# (PyNaCl:音声の暗号化、davey:Discord の新しい音声暗号化方式 DAVE)も一緒に入ります。
+discord.py[voice]==2.7.1
+# 音声の暗号化(DAVE)用の部品。discord.py[voice] で一緒に入るが、版を固定する。
+# 理由:davey 0.2 系は鍵の使い始めに新しい呼び出しが必要になり、discord.py 2.7.1 はそれに対応していない。
+#       0.2 系だとエラーも出ずに音声が流れない(2026-12-20 に確認)。discord.py 側の修正が出るまで 0.1.7 を使う。
+davey==0.1.7
+
+# Google Gemini API の公式 SDK(旧 SDK の google-generativeai ではなく、こちらを使う)
+google-genai==3.12.0
+
+# 自動テスト用(ボットの動作には不要)
+pytest==9.2.0

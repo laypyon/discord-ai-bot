@@ -1,0 +1,16 @@
+# 秘密の値(トークン、API キー)。絶対に Git に入れない
+.env
+
+# 仮想環境(各自のパソコンで作り直せる)
+.venv/
+
+# ログ
+logs/
+
+# Python が自動で作るキャッシュ
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# macOS が自動で作るファイル
+.DS_Store
