@@ -364,3 +364,101 @@ def test_共通コマンドと同じコマンド名はエラー_talk(personas_di
     make_persona("alice", change={"command_name": "talk"})
 
     assert "talk" in problems_of(personas_dir)[0]
+
+
+# ------------------------------------------------------------
+# 感情ごとの声 [emotions.○○]
+# ------------------------------------------------------------
+
+
+def _emotions(**extra) -> dict:
+    """テスト用の感情の表(normal と、指定したもの)。"""
+    return {"normal": {"label": "普通", "description": "ふだん"}, **extra}
+
+
+def test_感情を書いた順に読み込める(personas_dir, make_persona):
+    make_persona("alice")
+
+    alice = load_personas(personas_dir).personas[0]
+
+    assert [e.id for e in alice.emotions] == ["normal", "joy"]
+    joy = alice.emotion("joy")
+    assert joy.label == "喜び"
+    assert joy.adjustment.speed == 1.1
+    assert joy.adjustment.pitch == 0.0  # 書かなかった項目は変えない
+
+
+def test_感情ごとの話者IDと_いつもの声(personas_dir, make_persona):
+    make_persona("alice")
+
+    alice = load_personas(personas_dir).personas[0]
+
+    assert alice.speaker_id_for(alice.emotion("joy")) == 2  # 感情で声の種類を変えている
+    assert alice.speaker_id_for(alice.emotion("normal")) == 1  # [voice] の voicevox_speaker_id
+    assert alice.all_speaker_ids() == [1, 2]
+
+
+def test_知らない感情や指定なしはnormalになる(personas_dir, make_persona):
+    make_persona("alice")
+
+    alice = load_personas(personas_dir).personas[0]
+
+    assert alice.emotion(None).id == "normal"
+    assert alice.emotion("unknown").id == "normal"
+
+
+def test_emotionsの表がないとエラー(personas_dir, make_persona):
+    make_persona("alice", remove=["emotions"])
+
+    assert problems_of(personas_dir) == ["personas/alice/persona.toml: 必須の表 [emotions] がありません"]
+
+
+def test_normalがないとエラー(personas_dir, make_persona):
+    make_persona("alice", remove=["emotions.normal"])
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "必須の表 [emotions.normal] がありません" in problems[0]
+
+
+def test_感情の問題はまとめて出る(personas_dir, make_persona):
+    make_persona(
+        "alice",
+        change={
+            "emotions": _emotions(
+                Bad={"label": "大文字", "description": "x"},
+                joy={"label": "喜び", "speed": 3.0, "pich": 0.1},
+                fun={"label": "普通", "description": "x", "speaker_id": "79", "jitter": True},
+            )
+        },
+    )
+
+    problems = [p.split(": ", 1)[1] for p in problems_of(personas_dir)]
+
+    assert problems == [
+        '感情の ID "Bad" に使えない文字があります(小文字の英字で始め、小文字の英数字と _ だけにしてください)',
+        "[emotions.joy] に知らない項目があります:pich"
+        "(書ける項目:label, description, speaker_id, pitch, speed, intonation, volume, pre_phoneme, post_phoneme, jitter)",
+        '必須項目 "emotions.joy.description" がありません',
+        '"emotions.joy.speed" は 0.5 〜 2.0 の範囲にしてください(今は 3.0)',
+        '"emotions.fun.speaker_id" は整数で書いてください(今は 文字列)',
+        '"emotions.fun.jitter" は数で書いてください(今は true/false)',
+    ]
+
+
+def test_感情のlabelが重なるとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"emotions": _emotions(calm={"label": "普通", "description": "落ち着き"})})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert '感情の label "普通" が複数の感情で使われています:normal, calm' in problems[0]
+
+
+def test_調整の値は整数で書いてもよい(personas_dir, make_persona):
+    make_persona("alice", change={"emotions": _emotions(loud={"label": "大声", "description": "x", "volume": 2})})
+
+    alice = load_personas(personas_dir).personas[0]
+
+    assert alice.emotion("loud").adjustment.volume == 2.0

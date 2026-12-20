@@ -8,6 +8,9 @@ VOICEVOX のアプリを起動しておくと、settings.toml の url(初期値 
   1. /audio_query … 文章から「読み方・高さ・速さ」などの設計図を作ってもらう
   2. /synthesis   … その設計図から音声を作ってもらう
 
+1 と 2 の間で、感情に合わせて設計図の「高さ・速さ・抑揚・音量・前後の間」を調整する
+(VoiceAdjustment。値は persona.toml の [emotions.○○] に書く)。
+
 VOICEVOX が起動していない・エラーのときは TTSUnavailable を出す。
 キャラのセリフ(tts_unavailable)に置き換えるのは bot.py の役目。
 """
@@ -15,7 +18,10 @@ VOICEVOX が起動していない・エラーのときは TTSUnavailable を出�
 from __future__ import annotations
 
 import logging
+import random
 import re
+from dataclasses import dataclass
+from typing import Any
 
 import aiohttp
 
@@ -70,6 +76,54 @@ def clean_for_speech(text: str) -> str:
 
 
 # ------------------------------------------------------------
+# 感情に合わせた声の調整
+# ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VoiceAdjustment:
+    """
+    声の調整。初期値のままなら、VOICEVOX の標準の読み方になる。
+    VOICEVOX の設計図(audio_query)の項目に、次のように当てはめる。
+    """
+
+    pitch: float = 0.0  # 声の高さ。pitchScale に足す(0 で変えない、+ で高く)
+    speed: float = 1.0  # 話す速さ。speedScale に掛ける(1 で変えない、1.1 で 1 割速く)
+    intonation: float = 1.0  # 抑揚の強さ。intonationScale に掛ける
+    volume: float = 1.0  # 音量。volumeScale に掛ける
+    pre_phoneme: float = 0.0  # 話し始める前の間(秒)。prePhonemeLength に足す(- で短く)
+    post_phoneme: float = 0.0  # 話し終えた後の間(秒)。postPhonemeLength に足す
+    # 声の震え。VOICEVOX にはない項目なので、音(モーラ)ごとの高さに ±jitter のランダムな揺れを足して作る
+    jitter: float = 0.0
+
+
+NO_ADJUSTMENT = VoiceAdjustment()
+
+
+def apply_adjustment(query: dict[str, Any], adjustment: VoiceAdjustment, rng: random.Random | None = None) -> dict[str, Any]:
+    """
+    VOICEVOX の設計図(audio_query の結果)に声の調整を当てはめる(query をそのまま書き換えて返す)。
+    rng はテストで揺れを決まった値にするためのもの。ふだんは省略する。
+    """
+    query["pitchScale"] = query.get("pitchScale", 0.0) + adjustment.pitch
+    query["speedScale"] = query.get("speedScale", 1.0) * adjustment.speed
+    query["intonationScale"] = query.get("intonationScale", 1.0) * adjustment.intonation
+    query["volumeScale"] = query.get("volumeScale", 1.0) * adjustment.volume
+    # 間はマイナスにできないので、0 未満にならないようにする
+    query["prePhonemeLength"] = max(0.0, query.get("prePhonemeLength", 0.1) + adjustment.pre_phoneme)
+    query["postPhonemeLength"] = max(0.0, query.get("postPhonemeLength", 0.1) + adjustment.post_phoneme)
+
+    if adjustment.jitter > 0:
+        rng = rng or random.Random()
+        for phrase in query.get("accent_phrases", []):
+            for mora in phrase.get("moras", []):
+                # 高さが 0 の音(無声音、「ッ」など)は声にならないので、揺らさない
+                if mora.get("pitch", 0) > 0:
+                    mora["pitch"] += rng.uniform(-adjustment.jitter, adjustment.jitter)
+    return query
+
+
+# ------------------------------------------------------------
 # VOICEVOX とのやり取り
 # ------------------------------------------------------------
 
@@ -93,14 +147,18 @@ class VoicevoxClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
-    async def synthesize(self, text: str, speaker_id: int) -> bytes:
-        """文章を音声(WAV 形式のデータ)にする。使えないときは TTSUnavailable を出す。"""
+    async def synthesize(self, text: str, speaker_id: int, adjustment: VoiceAdjustment = NO_ADJUSTMENT) -> bytes:
+        """
+        文章を音声(WAV 形式のデータ)にする。adjustment で声を調整する(感情に合わせるため)。
+        使えないときは TTSUnavailable を出す。
+        """
         session = self._get_session()
         params = {"speaker": str(speaker_id)}
         try:
             async with session.post("/audio_query", params={**params, "text": text}) as response:
                 response.raise_for_status()
                 query = await response.json()
+            apply_adjustment(query, adjustment)
             async with session.post("/synthesis", params=params, json=query) as response:
                 response.raise_for_status()
                 return await response.read()

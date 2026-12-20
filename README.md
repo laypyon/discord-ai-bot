@@ -179,7 +179,10 @@ Discord に「アプリケーションが応答しませんでした」と表示
    Discord 側での作業はいりません。ボットが、チャンネルごとにキャラ用の送信口(Webhook)を自動で作ります。
 4. 読み上げの声は、VOICEVOX を起動して http://localhost:50021/speakers を開くと、話者 ID を調べられます。
    クレジット(`credit_name`)は、各キャラの利用規約で指定された書き方にしてください。
-5. 次のどちらかで、書いた内容に間違いがないか確かめます。
+5. 感情ごとの声を `[emotions.<感情 ID>]` に書きます(`[emotions.normal]` は必須)。
+   感情ごとに声の種類(VOICEVOX のスタイル)や、高さ・速さ・抑揚・音量・間・震えを変えられます。
+   書ける項目は、ひな形のコメントを見てください。下の「感情ごとの声の聞き比べ」で確かめられます。
+6. 次のどちらかで、書いた内容に間違いがないか確かめます。
    - `pytest` … 自動テストで、全キャラの定義をチェックします
    - `python -m app.main` … 起動して、全キャラの定義をチェックします
 
@@ -193,8 +196,22 @@ Discord に「アプリケーションが応答しませんでした」と表示
 
 | キャラ ID | 表示名 | コマンド | 声 |
 |---|---|---|---|
-| `hisyo` | 神崎 玲(同い年の秘書) | `/ask_hisyo` | もち子さん(ノーマル) |
-| `yoko` | 怜月(居候の妖狐) | `/ask_yoko` | 櫻歌ミコ(ノーマル) |
+| `hisyo` | 神崎 玲(同い年の秘書) | `/ask_hisyo` | もち子さん(ノーマル。感情によって泣き・怒り・喜び) |
+| `yoko` | 怜月(居候の妖狐) | `/ask_yoko` | 櫻歌ミコ(ノーマル。感情は高さや速さで表す) |
+
+### 感情ごとの声の聞き比べ
+
+VOICEVOX のアプリを起動してから、プロジェクト直下で実行します(ボットの起動は不要です)。
+
+```bash
+python -m app.voice_preview hisyo                     # 全部の感情を、見本の文で作る
+python -m app.voice_preview hisyo "読ませたい文"        # 文を指定する
+python -m app.voice_preview hisyo --emotion joy anger  # 感情を選ぶ
+python -m app.voice_preview hisyo --play               # 作ったあと、順に再生する(Mac)
+```
+
+音声ファイルは `logs/voice_preview/<キャラ ID>/` に、`01_normal.wav` のような名前で保存されます。
+persona.toml の値を変えたら、もう一度実行すると聞き比べられます(前回のファイルは消えます)。
 
 ## ログ
 
@@ -266,7 +283,8 @@ discord-ai-bot/
 │   ├── bot.py           … Discord のコマンド
 │   ├── history.py       … チャンネルの履歴の読み取り
 │   ├── gemini_client.py … Gemini とのやり取り
-│   ├── tts.py           … VOICEVOX による音声合成
+│   ├── tts.py           … VOICEVOX による音声合成(感情ごとの声の調整を含む)
+│   ├── voice_preview.py … 感情ごとの声の聞き比べ(試聴用)
 │   ├── voice_queue.py   … 読み上げの順番待ち
 │   └── webhook_sender.py … キャラの名前とアイコンで送る(Webhook)
 ├── tests/               … 自動テスト

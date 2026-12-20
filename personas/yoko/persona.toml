@@ -75,5 +75,127 @@ cooldown = "これこれ、そう急かすでない。少し待っておれ。"
 [voice]
 # 櫻歌ミコ(ノーマル)。2026-12-20 に VOICEVOX 0.26.2 で確認
 # クレジットは利用規約で指定された書き方。規約:https://voicevox35miko.studio.site/rule
-voicevox_speaker_id = 43
+voicevox_speaker_id = 43   # ノーマル(櫻歌ミコは感情の声の種類がないので、高さや速さで表す)
 credit_name = "VOICEVOX:櫻歌ミコ"
+
+# ------------------------------------------------------------
+# 感情ごとの声。[emotions.<感情 ID>] を 1 つずつ書きます(項目の説明は personas/_template/persona.toml)。
+# ------------------------------------------------------------
+
+[emotions.normal]
+label = "普通"
+description = "感情を特に込めない、普通の説明や受け答え"
+
+[emotions.joy]
+label = "喜び"
+description = "嬉しい、幸せ、満足している。褒められた、良い結果が出たとき"
+pitch = 0.03
+speed = 1.05
+intonation = 1.20
+volume = 1.05
+
+[emotions.anger]
+label = "怒り"
+description = "怒っている、不満、憤慨している"
+pitch = -0.02
+speed = 1.08
+intonation = 1.35
+volume = 1.12
+post_phoneme = -0.05
+
+[emotions.sadness]
+label = "悲しみ"
+description = "悲しい、落ち込んでいる、寂しい"
+pitch = -0.04
+speed = 0.85
+intonation = 0.70
+volume = 0.85
+pre_phoneme = 0.05
+post_phoneme = 0.15
+
+[emotions.fun]
+label = "楽しさ"
+description = "ワクワクしている、愉快、面白がっている。これからのことを楽しみにしているとき"
+pitch = 0.02
+speed = 1.12
+intonation = 1.25
+volume = 1.05
+post_phoneme = -0.03
+
+[emotions.surprise]
+label = "驚き"
+description = "予想外のことにびっくりしている、意外に思っている"
+pitch = 0.05
+speed = 1.10
+intonation = 1.45
+volume = 1.05
+
+[emotions.confusion]
+label = "困惑"
+description = "どうしようと戸惑っている、混乱している。何と答えればよいか迷っているとき"
+pitch = 0.01
+speed = 0.92
+intonation = 1.15
+volume = 0.90
+pre_phoneme = 0.05
+post_phoneme = 0.10
+jitter = 0.010
+
+[emotions.fear]
+label = "恐怖"
+description = "怖がっている、怯えている、恐ろしいと感じている"
+pitch = 0.02
+speed = 1.05
+intonation = 1.20
+volume = 0.80
+post_phoneme = 0.05
+jitter = 0.020
+
+[emotions.anxiety]
+label = "不安"
+description = "心配している、落ち着かない、緊張している。まだ起きていないことを気にしているとき"
+pitch = -0.02
+speed = 0.95
+intonation = 0.80
+volume = 0.90
+pre_phoneme = 0.05
+post_phoneme = 0.10
+jitter = 0.008
+
+[emotions.relief]
+label = "安心"
+description = "ほっとしている、安堵している、落ち着いている"
+pitch = -0.01
+speed = 0.90
+intonation = 0.90
+volume = 0.95
+post_phoneme = 0.15
+
+[emotions.exasperation]
+label = "呆れ"
+description = "うんざりしている、諦めている、あきれている"
+pitch = -0.03
+speed = 0.92
+intonation = 0.65
+volume = 0.95
+pre_phoneme = 0.10
+post_phoneme = 0.10
+
+[emotions.sarcasm]
+label = "皮肉"
+description = "嫌味を言う、からかう、冷笑する"
+pitch = -0.01
+speed = 0.95
+intonation = 1.15
+volume = 0.95
+pre_phoneme = 0.05
+
+[emotions.serious]
+label = "真剣"
+description = "本気、決意している、重要な話や注意をするとき"
+pitch = -0.03
+speed = 0.93
+intonation = 0.90
+volume = 1.05
+pre_phoneme = 0.05
+post_phoneme = 0.05

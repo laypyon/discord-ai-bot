@@ -27,19 +27,19 @@ def _toml_value(value: Any) -> str:
     raise TypeError(f"テスト用の TOML に書けない値です: {value!r}")
 
 
-def to_toml(data: dict[str, Any]) -> str:
-    """辞書を TOML の文章にする(テスト用の簡単なもの。表は 1 段だけ対応)。"""
+def to_toml(data: dict[str, Any], prefix: str = "") -> str:
+    """辞書を TOML の文章にする(テスト用の簡単なもの)。表の中の表は [emotions.normal] の形で書く。"""
     lines: list[str] = []
     tables: list[tuple[str, dict[str, Any]]] = []
     for key, value in data.items():
         if isinstance(value, dict):
-            tables.append((key, value))
+            tables.append((f"{prefix}{key}", value))
         else:
             lines.append(f"{key} = {_toml_value(value)}")
+    text = "\n".join(lines) + "\n" if lines else ""
     for name, table in tables:
-        lines.append(f"\n[{name}]")
-        lines += [f"{key} = {_toml_value(value)}" for key, value in table.items()]
-    return "\n".join(lines) + "\n"
+        text += f"\n[{name}]\n" + to_toml(table, prefix=f"{name}.")
+    return text
 
 
 def valid_persona_data(persona_id: str) -> dict[str, Any]:
@@ -62,6 +62,10 @@ def valid_persona_data(persona_id: str) -> dict[str, Any]:
             "cooldown": "少し待って",
         },
         "voice": {"voicevox_speaker_id": 1, "credit_name": "VOICEVOX:テスト"},
+        "emotions": {
+            "normal": {"label": "普通", "description": "ふだんの受け答え"},
+            "joy": {"label": "喜び", "description": "嬉しいとき", "speaker_id": 2, "speed": 1.1},
+        },
     }
 
 

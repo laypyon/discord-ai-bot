@@ -67,7 +67,8 @@ discord-ai-bot/
 │   ├── gemini_client.py … Gemini とのやり取り
 │   ├── tts.py           … VOICEVOX による音声合成
 │   ├── voice_queue.py   … 読み上げの順番待ち
-│   └── webhook_sender.py … キャラの名前とアイコンで送る(Webhook)
+│   ├── webhook_sender.py … キャラの名前とアイコンで送る(Webhook)
+│   └── voice_preview.py … 感情ごとの声の聞き比べ(試聴用。`python -m app.voice_preview <キャラID>`)
 ├── tests/               … 自動テスト(※提案で追加。conftest.py、test_persona.py、test_config.py)
 ├── logs/                … ログ出力先(Git 対象外)
 └── .venv/               … 仮想環境(Git 対象外)
@@ -123,6 +124,10 @@ discord-ai-bot/
 | `[voice]` `credit_name` | ○ | クレジット表記用の話者名(例:「VOICEVOX:四国めたん」) |
 | `embed_color` | ○ | テーマカラー。`"#FF6699"` 形式の文字列 |
 | `avatar` | 任意 | アイコン画像のファイル名(同じフォルダ内)。例:`avatar.png` |
+| `[emotions.<感情ID>]` | ○ | 感情ごとの声(段階 11)。`[emotions.normal]` は必須(感情の指定がない・知らない感情のときに使う)。感情 ID は小文字の英字で始め、小文字の英数字と `_` だけ |
+| └ `label` `description` | ○ | 感情の名前(キャラの中で重複不可)と、どんなときに使うか |
+| └ `speaker_id` | 任意 | 声の種類を変えるときの話者 ID。省略すると `voicevox_speaker_id` |
+| └ `pitch` `speed` `intonation` `volume` `pre_phoneme` `post_phoneme` `jitter` | 任意 | 声の調整(6-4)。範囲外・知らない項目は起動時エラー |
 
 ### 5-2. 起動時チェック(`persona.py`)
 
@@ -203,6 +208,11 @@ discord-ai-bot/
 - VOICEVOX が起動していない・エラーのときは、テキスト回答はそのまま送り、キャラの `tts_unavailable` セリフを添える。ボットは落とさない。
   - セリフは Embed の本文ではなく別の欄(フィールド)に出す。本文に混ぜると、履歴を読むときに回答の一部として扱われるため。
 - 再生は `FFmpegOpusAudio`(FFmpeg に Opus への変換まで任せる)を使う。Mac に libopus を別に入れなくて済むため。
+- **感情ごとの声(段階 11)**:感情の `speaker_id` で声の種類を変え、VOICEVOX の設計図(audio_query)を次のように調整してから合成する(`tts.py` の `apply_adjustment`)。
+  - `pitch` は `pitchScale` に足す。`speed`・`intonation`・`volume` はそれぞれの倍率に掛ける。
+  - `pre_phoneme`・`post_phoneme` は前後の間(標準 0.1 秒)に足す差分(0 未満にはしない)。
+  - `jitter` は VOICEVOX にない項目。音(モーラ)ごとの高さに ±jitter のランダムな揺れを足して「声の震え」にする(高さ 0 の音は揺らさない)。
+  - 起動時の話者 ID の確認には、感情ごとの `speaker_id` も含める。
 - `/join` `/leave` の返事は本人にだけ見える表示(ephemeral)。キャラの言葉ではないので、コードに書いてよい。
 - 起動時に FFmpeg・VOICEVOX・各キャラの話者 ID を確認し、問題があればログで知らせる(読み上げを使わない人もいるので、起動は止めない)。
 
@@ -308,6 +318,9 @@ discord-ai-bot/
 | 8 | `/history_clear`:区切りを置き、それより前の履歴を読まない | 区切りの後の質問で、前の会話を踏まえなくなる(完了:2026-12-20) |
 | 9 | `/askall`:全キャラがランダムな順で答える(後のキャラは前のキャラの回答を読む) | 全員が答え、順番が毎回変わり、後のキャラが前の回答に触れる(完了:2026-12-20) |
 | 10 | `/talk`:お題についてキャラ同士が交互に話す | 決めた回数だけ交互に話し、ボイスチャンネルでは順に読み上げる(完了:2026-12-20) |
+| 11 | 感情ごとの声:persona.toml の `[emotions.○○]`、`tts.py` の声の調整、試聴用の `voice_preview.py` | `python -m app.voice_preview hisyo --play` で感情ごとに声が変わる。範囲外の値でキャラ定義エラーになる(完了:2026-12-20) |
+| 12 | (予定)Gemini から文ごとに感情つきで受け取る。固定のセリフにも感情を付ける | 未定(段階 11 の確認後に詳細を決める) |
+| 13 | (予定)文ごとに別のメッセージで送る(1 件目は返答、2 件目以降はフォローアップ)。`/askall` `/talk` は 1 キャラ分をまとめて送る。履歴では連続した同じキャラのメッセージを 1 件にまとめる | 未定 |
 
 ---
 
@@ -332,7 +345,7 @@ discord-ai-bot/
 
 - **新しい会話を始めたら、まず `docs/decisions.md`(これまでの決定と理由)を読む。** 決定を変えるとき、新しく決めたときは、そのファイルにも追記する。
 
-- 2026-12-20:**段階 0〜10 がすべて完了**(ユーザーが Discord で動作を確認済み)。自動テストは 218 件。
+- 2026-12-20:**段階 0〜10 がすべて完了**(ユーザーが Discord で動作を確認済み)。
   - キャラは 2 人:神崎 玲(`hisyo`、`/ask_hisyo`)と怜月(`yoko`、`/ask_yoko`)。アイコン画像も設定済み。
   - 共通コマンド:`/characters` `/join` `/leave` `/history_clear` `/askall` `/talk`。
 - 2026-12-20:**GitHub のリポジトリを公開(public)にした**(決定 #72〜#74)。
@@ -343,7 +356,9 @@ discord-ai-bot/
 - Git:ブランチは `main`。GitHub の公開リポジトリ `laypyon/discord-ai-bot` に push 済み。
   - 画像を含む大きい push で HTTP 401 が出たため、このリポジトリだけ `http.postBuffer` を大きくしてある。
 - ボットの起動(`python -m app.main`)はユーザーが行う。Claude は起動しない(以前、誤って起動したことがあるため)。
-- 次にやること:決まっていない(新しい依頼を待つ)。
+- 2026-12-20:**段階 11(感情ごとの声)が完了**(ユーザーが試聴して確認。玲は喜び・安心・呆れを調整し、皮肉はコメントアウト。決定 #80)。自動テストは 234 件。
+  - 依頼の全体:文ごとに感情を付けて返し、文ごとにメッセージを送る(段階 12・13 の予定。決定 #76)。
+- 次にやること:段階 12 の詳細を決める(メッセージに感情名を出すか、Embed か普通の文か、固定セリフの感情の書き方など)。
 - 今後気にかけること:
   - `davey==0.1.7` の固定:discord.py の新しい版で音声の暗号化の不具合が直ったら、固定を外せるか確かめる(決定 #56)。
   - Gemini の無料枠:`gemini-3.8-flash` は 1 日 20 回。予備は `gemini-3.6-flash` → `gemini-helium` → `gemini-3.5-flash-lite` の順(決定 #75)。モデルを足すときは、先に無料枠と `thinking_level = "low"` への対応を公式で確認する。

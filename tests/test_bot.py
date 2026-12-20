@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -320,9 +321,11 @@ class FakeTTS:
     def __init__(self, available: bool = True) -> None:
         self.available = available
         self.calls: list[tuple[str, int]] = []
+        self.adjustments: list = []  # 声の調整(感情ごと)
 
-    async def synthesize(self, text: str, speaker_id: int) -> bytes:
+    async def synthesize(self, text: str, speaker_id: int, adjustment=None) -> bytes:
         self.calls.append((text, speaker_id))
+        self.adjustments.append(adjustment)
         if not self.available:
             from app.tts import TTSUnavailable
 
@@ -368,6 +371,36 @@ def test_音声モードでは短く答えさせてキャラの声で読み上�
     embed = interaction.followup.send.call_args.kwargs["embed"]
     assert embed.footer.text == "VOICEVOX:テスト"  # 読み上げたときはクレジットを表示
     assert embed.fields == []
+
+
+def test_感情を指定するとその感情の声と調整で読み上げる(personas):
+    tts, queue = FakeTTS(), FakeQueue()
+    bot = CharacterBot(make_settings(), personas, FakeGemini(), tts=tts, voice_queue=queue)
+    guild = MagicMock()
+
+    assert asyncio.run(bot.speak(guild, personas[0], "やった！", emotion_id="joy")) is True
+    assert asyncio.run(bot.speak(guild, personas[0], "ふつう。")) is True
+    assert asyncio.run(bot.speak(guild, personas[0], "なぞ。", emotion_id="unknown")) is True
+
+    # joy は声の種類(話者 ID 2)と速さを変える。指定なし・知らない感情は normal(いつもの声)
+    assert [speaker for _, speaker in tts.calls] == [2, 1, 1]
+    assert tts.adjustments[0].speed == 1.1
+    assert tts.adjustments[1].speed == 1.0
+
+
+def test_起動時に感情ごとの話者IDも確かめる(personas, caplog):
+    class Speakers(FakeTTS):
+        async def speaker_ids(self):
+            return {1}  # 感情 joy の話者 ID 2 がない
+
+    bot = CharacterBot(make_settings(), personas, FakeGemini(), tts=Speakers(), voice_queue=FakeQueue())
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(bot.check_voice_tools())
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "話者 ID" in r.getMessage()]
+    assert len(warnings) == len(personas)  # 各キャラの joy(話者 ID 2)
+    assert all("話者 ID 2 が VOICEVOX にありません" in w for w in warnings)
 
 
 def test_VOICEVOXが使えないときは文字の回答にセリフを添える(personas):

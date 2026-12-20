@@ -71,5 +71,127 @@ cooldown = "少々お待ちください。前のご依頼を整理しており�
 [voice]
 # もち子さん(ノーマル)。2026-12-20 に VOICEVOX 0.26.2 で確認
 # クレジットは利用規約で指定された書き方。規約:https://vtubermochio.wixsite.com/mochizora/利用規約
-voicevox_speaker_id = 20
+voicevox_speaker_id = 20   # ノーマル(もち子さんの声の種類:泣き 77・怒り 78・喜び 79・のんびり 80。のんびりは語尾が上がって聞こえるので使っていない)
 credit_name = "VOICEVOX:もち子(cv 明日葉よもぎ)"
+
+# ------------------------------------------------------------
+# 感情ごとの声。[emotions.<感情 ID>] を 1 つずつ書きます(項目の説明は personas/_template/persona.toml)。
+# ------------------------------------------------------------
+
+[emotions.normal]
+label = "普通"
+description = "感情を特に込めない、普通の説明や受け答え"
+
+[emotions.joy]
+label = "喜び"
+description = "嬉しい、幸せ、満足している。褒められた、良い結果が出たとき"
+speaker_id = 79   # 喜び
+# 喜びの声だけだとおっとりしすぎるため、少し高く・速く・抑揚を強くして明るくする
+pitch = 0.02
+speed = 1.06
+intonation = 1.20
+post_phoneme = -0.02
+
+[emotions.anger]
+label = "怒り"
+description = "怒っている、不満、憤慨している"
+speaker_id = 78   # 怒り
+intonation = 1.05
+volume = 1.05
+
+[emotions.sadness]
+label = "悲しみ"
+description = "悲しい、落ち込んでいる、寂しい"
+speaker_id = 77   # 泣き
+speed = 0.95
+post_phoneme = 0.10
+
+[emotions.fun]
+label = "楽しさ"
+description = "ワクワクしている、愉快、面白がっている。これからのことを楽しみにしているとき"
+speaker_id = 79   # 喜び
+pitch = 0.01
+speed = 1.08
+intonation = 1.10
+post_phoneme = -0.03
+
+[emotions.surprise]
+label = "驚き"
+description = "予想外のことにびっくりしている、意外に思っている"
+pitch = 0.04
+speed = 1.10
+intonation = 1.35
+volume = 1.05
+
+[emotions.confusion]
+label = "困惑"
+description = "どうしようと戸惑っている、混乱している。何と答えればよいか迷っているとき"
+pitch = 0.01
+speed = 0.93
+intonation = 1.15
+volume = 0.90
+pre_phoneme = 0.05
+post_phoneme = 0.10
+jitter = 0.010
+
+[emotions.fear]
+label = "恐怖"
+description = "怖がっている、怯えている、恐ろしいと感じている"
+speaker_id = 77   # 泣き
+pitch = 0.01
+speed = 1.05
+volume = 0.85
+post_phoneme = 0.05
+jitter = 0.015
+
+[emotions.anxiety]
+label = "不安"
+description = "心配している、落ち着かない、緊張している。まだ起きていないことを気にしているとき"
+pitch = -0.02
+speed = 0.95
+intonation = 0.80
+volume = 0.90
+pre_phoneme = 0.05
+post_phoneme = 0.10
+jitter = 0.008
+
+[emotions.relief]
+label = "安心"
+description = "ほっとしている、安堵している、落ち着いている"
+# のんびり(80)は語尾が上がって聞こえるため、普通の声をゆっくり・やわらかくして表す
+pitch = -0.01
+speed = 0.92
+intonation = 0.90
+volume = 0.95
+post_phoneme = 0.15
+
+[emotions.exasperation]
+label = "呆れ"
+description = "うんざりしている、諦めている、あきれている"
+# のんびり(80)は語尾が上がって聞こえるため、普通の声を低く・抑揚を弱くして表す
+pitch = -0.03
+speed = 0.93
+intonation = 0.75
+volume = 0.95
+pre_phoneme = 0.10
+post_phoneme = 0.05
+
+# 皮肉は玲の性格に合わない(嫌味やからかいは言わない)ため、使わない。使うときは # を外す
+# [emotions.sarcasm]
+# label = "皮肉"
+# description = "嫌味を言う、からかう、冷笑する"
+# pitch = -0.01
+# speed = 0.95
+# intonation = 1.15
+# volume = 0.95
+# pre_phoneme = 0.05
+
+[emotions.serious]
+label = "真剣"
+description = "本気、決意している、重要な話や注意をするとき"
+pitch = -0.03
+speed = 0.93
+intonation = 0.90
+volume = 1.05
+pre_phoneme = 0.05
+post_phoneme = 0.05

@@ -622,17 +622,23 @@ class CharacterBot(discord.Client):
 
     # --- 読み上げ ---
 
-    async def speak(self, guild: discord.Guild, persona: Persona, text: str) -> bool | None:
+    async def speak(
+        self, guild: discord.Guild, persona: Persona, text: str, emotion_id: str | None = None
+    ) -> bool | None:
         """
         キャラの声で音声を作り、読み上げの列に並べる。
+        emotion_id は感情の ID(persona.toml の [emotions.○○])。省略・知らない感情なら「normal」の声。
         戻り値:True = 並べた / False = VOICEVOX が使えなかった / None = 読み上げる文字がなかった
         """
         speech = clean_for_speech(text)
         if not speech:
             log.info("/%s:読み上げる文字がないので、読み上げを飛ばします", persona.command_name)
             return None
+        emotion = persona.emotion(emotion_id)
         try:
-            audio = await self.tts.synthesize(speech, persona.voice.speaker_id)
+            audio = await self.tts.synthesize(
+                speech, persona.speaker_id_for(emotion), adjustment=emotion.adjustment
+            )
         except TTSUnavailable:
             return False
         self.voice_queue.enqueue(guild, audio)
@@ -743,13 +749,15 @@ class CharacterBot(discord.Client):
             log.info("VOICEVOX に接続できません。読み上げを使うときは、VOICEVOX のアプリを起動してください")
             return
         for persona in self.personas:
-            if persona.voice.speaker_id not in available:
-                log.warning(
-                    "%s(%s)の voicevox_speaker_id %s が VOICEVOX にありません。persona.toml を確認してください",
-                    persona.display_name,
-                    persona.id,
-                    persona.voice.speaker_id,
-                )
+            # 感情ごとに声の種類を変えている場合は、その話者 ID も確かめる
+            for speaker_id in persona.all_speaker_ids():
+                if speaker_id not in available:
+                    log.warning(
+                        "%s(%s)の話者 ID %s が VOICEVOX にありません。persona.toml の [voice] と [emotions.○○] を確認してください",
+                        persona.display_name,
+                        persona.id,
+                        speaker_id,
+                    )
         log.info("VOICEVOX に接続できました(使える話者:%d 種類)", len(available))
 
     async def close(self) -> None:

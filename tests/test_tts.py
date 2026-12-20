@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import socket
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -14,7 +15,7 @@ import pytest
 from aiohttp import web
 
 from app.config import VoicevoxSettings
-from app.tts import TTSUnavailable, VoicevoxClient, clean_for_speech
+from app.tts import TTSUnavailable, VoiceAdjustment, VoicevoxClient, apply_adjustment, clean_for_speech
 from app.voice_queue import VoiceQueue
 
 # ------------------------------------------------------------
@@ -51,19 +52,25 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-async def with_fake_voicevox(test, *, fail_synthesis: bool = False):
-    """偽の VOICEVOX を起動して test(client, 受け取った問い合わせの記録) を実行する。"""
+async def with_fake_voicevox(test, *, fail_synthesis: bool = False, bodies: list | None = None):
+    """
+    偽の VOICEVOX を起動して test(client, 受け取った問い合わせの記録) を実行する。
+    bodies を渡すと、/synthesis に届いた設計図(audio_query の結果を調整したもの)をそこにためる。
+    """
     received: list[tuple[str, dict]] = []
 
     async def audio_query(request: web.Request) -> web.Response:
         received.append(("audio_query", dict(request.query)))
-        return web.json_response({"accent_phrases": [], "speedScale": 1.0})
+        return web.json_response(
+            {"accent_phrases": [], "speedScale": 1.0, "pitchScale": 0.0, "prePhonemeLength": 0.1, "postPhonemeLength": 0.1}
+        )
 
     async def synthesis(request: web.Request) -> web.Response:
         received.append(("synthesis", dict(request.query)))
         if fail_synthesis:
             return web.Response(status=422)
-        assert (await request.json())["speedScale"] == 1.0  # audio_query の結果がそのまま届く
+        if bodies is not None:
+            bodies.append(await request.json())
         return web.Response(body=b"RIFF....WAVE", content_type="audio/wav")
 
     async def speakers(request: web.Request) -> web.Response:
@@ -95,6 +102,29 @@ def test_文章を音声にできる():
         ]
 
     asyncio.run(with_fake_voicevox(test))
+
+
+def test_調整しなければ設計図はそのまま届く():
+    bodies: list = []
+
+    async def test(client, received):
+        await client.synthesize("こんにちは", speaker_id=3)
+
+    asyncio.run(with_fake_voicevox(test, bodies=bodies))
+    assert bodies[0]["speedScale"] == 1.0
+    assert bodies[0]["pitchScale"] == 0.0
+    assert bodies[0]["prePhonemeLength"] == 0.1
+
+
+def test_声の調整が設計図に当てはめられて届く():
+    bodies: list = []
+
+    async def test(client, received):
+        await client.synthesize("こんにちは", speaker_id=3, adjustment=VoiceAdjustment(speed=1.1, pitch=0.02))
+
+    asyncio.run(with_fake_voicevox(test, bodies=bodies))
+    assert bodies[0]["speedScale"] == pytest.approx(1.1)
+    assert bodies[0]["pitchScale"] == pytest.approx(0.02)
 
 
 def test_VOICEVOXがエラーを返したら使えないエラー():
@@ -236,3 +266,67 @@ def test_再生でエラーが起きても次の音声に進む():
     asyncio.run(test())
 
     assert played == [b"2"]
+
+
+# ------------------------------------------------------------
+# 声の調整(apply_adjustment)
+# ------------------------------------------------------------
+
+
+def _query() -> dict:
+    """VOICEVOX の設計図(audio_query の結果)の見本。"""
+    return {
+        "accent_phrases": [
+            {"moras": [{"text": "コ", "pitch": 5.7}, {"text": "ン", "pitch": 5.8}], "pause_mora": None},
+            {"moras": [{"text": "ッ", "pitch": 0.0}, {"text": "ハ", "pitch": 5.5}], "pause_mora": None},
+        ],
+        "speedScale": 1.0,
+        "pitchScale": 0.0,
+        "intonationScale": 1.0,
+        "volumeScale": 1.0,
+        "prePhonemeLength": 0.1,
+        "postPhonemeLength": 0.1,
+    }
+
+
+def test_調整なしなら設計図は変わらない():
+    assert apply_adjustment(_query(), VoiceAdjustment()) == _query()
+
+
+def test_高さは足し_速さ抑揚音量は掛け_間は足す():
+    query = apply_adjustment(
+        _query(),
+        VoiceAdjustment(pitch=-0.03, speed=0.9, intonation=1.2, volume=1.05, pre_phoneme=0.05, post_phoneme=-0.03),
+    )
+
+    assert query["pitchScale"] == pytest.approx(-0.03)
+    assert query["speedScale"] == pytest.approx(0.9)
+    assert query["intonationScale"] == pytest.approx(1.2)
+    assert query["volumeScale"] == pytest.approx(1.05)
+    assert query["prePhonemeLength"] == pytest.approx(0.15)
+    assert query["postPhonemeLength"] == pytest.approx(0.07)
+
+
+def test_間は0未満にならない():
+    query = apply_adjustment(_query(), VoiceAdjustment(pre_phoneme=-0.1, post_phoneme=-0.1))
+
+    assert query["prePhonemeLength"] == 0.0
+    assert query["postPhonemeLength"] == 0.0
+
+
+def test_震えは声になる音の高さだけを範囲内で揺らす():
+    query = apply_adjustment(_query(), VoiceAdjustment(jitter=0.02), rng=random.Random(1))
+    original = _query()
+
+    for phrase, before in zip(query["accent_phrases"], original["accent_phrases"]):
+        for mora, mora_before in zip(phrase["moras"], before["moras"]):
+            if mora_before["pitch"] == 0:
+                assert mora["pitch"] == 0  # 「ッ」などは揺らさない
+            else:
+                assert abs(mora["pitch"] - mora_before["pitch"]) <= 0.02
+    # 少なくとも 1 つは実際に揺れている
+    assert any(
+        m["pitch"] != b["pitch"]
+        for p, q in zip(query["accent_phrases"], original["accent_phrases"])
+        for m, b in zip(p["moras"], q["moras"])
+    )
