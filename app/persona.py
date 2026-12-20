@@ -64,13 +64,30 @@ _EMOTION_KEYS = ("label", "description", "speaker_id", *EMOTION_ADJUSTMENT_RANGE
 
 
 @dataclass(frozen=True)
-class PersonaMessages:
-    """エラーなどのときにキャラが話すセリフ。"""
+class Sentence:
+    """キャラの発言の 1 文と、その文の感情(感情 ID。persona.toml の [emotions.○○] の ○○)。"""
 
-    rate_limited: str  # Gemini の利用制限(429)・混雑(503)のとき
-    error: str  # その他のエラーのとき
-    tts_unavailable: str  # VOICEVOX が使えないとき
-    cooldown: str  # 連続質問を待ってもらうとき
+    text: str
+    emotion: str = NORMAL_EMOTION
+
+
+# キャラの発言(文の並び)。Gemini の回答も、固定のセリフもこの形で扱う
+Speech = tuple[Sentence, ...]
+
+
+def speech_text(speech: Speech | list[Sentence]) -> str:
+    """文の並びを、感情を付けないふつうの文章にする(ログの文字数や、ほかのキャラに渡すときに使う)。"""
+    return "".join(sentence.text for sentence in speech)
+
+
+@dataclass(frozen=True)
+class PersonaMessages:
+    """エラーなどのときにキャラが話すセリフ。文ごとに感情が付いている。"""
+
+    rate_limited: Speech  # Gemini の利用制限(429)・混雑(503)のとき
+    error: Speech  # その他のエラーのとき
+    tts_unavailable: Speech  # VOICEVOX が使えないとき
+    cooldown: Speech  # 連続質問を待ってもらうとき
 
 
 @dataclass(frozen=True)
@@ -108,6 +125,10 @@ class Persona:
     embed_color: int  # "#FF6699" を数値 0xFF6699 にしたもの(discord.py はこの形で受け取る)
     avatar_path: Path | None  # アイコン画像の場所。なければ None
     emotions: tuple[Emotion, ...] = ()  # 感情の一覧(persona.toml に書いた順。"normal" を必ず含む)
+    # ほかのキャラの呼び方(キャラ ID → 呼び方)。例:{"hisyo": "神崎"}。書いていないキャラは表示名で呼ぶ
+    call_names: dict[str, str] = field(default_factory=dict, hash=False)
+    # 読み上げのときの読み方(言葉 → 読み)。例:{"怜月": "れいげつ"}。どのキャラが話すときにも使う
+    readings: dict[str, str] = field(default_factory=dict, hash=False)
 
     def emotion(self, emotion_id: str | None) -> Emotion:
         """感情 ID から感情を返す。指定がない・知らない感情なら「normal」を返す。"""
@@ -121,6 +142,10 @@ class Persona:
     def speaker_id_for(self, emotion: Emotion) -> int:
         """その感情で使う VOICEVOX の話者 ID(感情で声の種類を変えないなら、いつもの声)。"""
         return emotion.speaker_id if emotion.speaker_id is not None else self.voice.speaker_id
+
+    def emotion_ids(self) -> list[str]:
+        """感情 ID の一覧(persona.toml に書いた順)。Gemini に選んでもらう選択肢になる。"""
+        return [e.id for e in self.emotions]
 
     def all_speaker_ids(self) -> list[int]:
         """このキャラが使う話者 ID の一覧(起動時に VOICEVOX にあるかを確かめるため)。重複は除く。"""
@@ -255,6 +280,73 @@ def _check_command_name(r: _PersonaReader, name: str) -> bool:
     return ok
 
 
+_MESSAGE_KEYS = ("rate_limited", "error", "tts_unavailable", "cooldown")
+
+
+def _read_speech(r: _PersonaReader, table: dict[str, Any], key: str) -> Speech | None:
+    """
+    固定のセリフを 1 つ読む。次のどちらの書き方でもよい。
+      error = "…"                                      … 全体を「normal」の 1 文として扱う
+      error = [{ emotion = "sadness", text = "…" }, …]  … 文ごとに感情を付ける
+    感情 ID が [emotions.○○] にあるかは、感情を読んだあとで確かめる(_check_speech_emotions)。
+    """
+    label = f"messages.{key}"
+    if key not in table:
+        r.add(f'必須項目 "{label}" がありません')
+        return None
+    value = table[key]
+    if isinstance(value, str):
+        text = r.text(table, key, label=label)
+        return (Sentence(text),) if text is not None else None
+    if not isinstance(value, list) or not value:
+        r.add(f'"{label}" は文字列か、{{ emotion = "…", text = "…" }} の並びで書いてください')
+        return None
+
+    before = len(r.problems)
+    sentences: list[Sentence] = []
+    for number, item in enumerate(value, start=1):
+        item_label = f"{label} の {number} 文目"
+        if not isinstance(item, dict):
+            r.add(f'{item_label} は {{ emotion = "…", text = "…" }} の形で書いてください')
+            continue
+        unknown = [k for k in item if k not in ("emotion", "text")]
+        if unknown:
+            r.add(f'{item_label} に知らない項目があります:{", ".join(unknown)}(書ける項目:emotion, text)')
+        text = r.text(item, "text", label=f"{item_label}の text")
+        emotion = r.text(item, "emotion", label=f"{item_label}の emotion")
+        if text is not None and emotion is not None:
+            sentences.append(Sentence(text, emotion))
+    return tuple(sentences) if len(r.problems) == before else None
+
+
+def _check_speech_emotions(r: _PersonaReader, messages: PersonaMessages, emotion_ids: set[str]) -> None:
+    """固定のセリフに書いた感情 ID が、[emotions.○○] にあるかを確かめる。"""
+    for key in _MESSAGE_KEYS:
+        for number, sentence in enumerate(getattr(messages, key), start=1):
+            if sentence.emotion not in emotion_ids:
+                r.add(
+                    f'messages.{key} の {number} 文目の emotion "{sentence.emotion}" は [emotions.○○] にありません'
+                    f'(ある感情:{", ".join(sorted(emotion_ids))})'
+                )
+
+
+def _read_text_table(r: _PersonaReader, data: dict[str, Any], name: str) -> dict[str, str]:
+    """「名前 = "文字列"」だけを並べる任意の表([call_names] [readings])を読む。なければ空。"""
+    if name not in data:
+        return {}
+    table = data[name]
+    if not isinstance(table, dict):
+        r.add(f"[{name}] は表として書いてください")
+        return {}
+    values: dict[str, str] = {}
+    for key, value in table.items():
+        if not isinstance(value, str) or not value.strip():
+            r.add(f'[{name}] の "{key}" は空でない文字列で書いてください')
+            continue
+        values[key] = value.strip()
+    return values
+
+
 def _read_emotions(r: _PersonaReader, table: dict[str, Any]) -> tuple[Emotion, ...] | None:
     """[emotions.○○] の表をすべて読む。問題があれば r にためて None を返す。"""
     before = len(r.problems)
@@ -372,12 +464,9 @@ def _load_one(folder: Path, where: str) -> tuple[Persona | None, list[str]]:
     messages: PersonaMessages | None = None
     messages_table = r.table(data, "messages")
     if messages_table is not None:
-        texts = {
-            key: r.text(messages_table, key, label=f"messages.{key}")
-            for key in ("rate_limited", "error", "tts_unavailable", "cooldown")
-        }
-        if all(value is not None for value in texts.values()):
-            messages = PersonaMessages(**texts)
+        speeches = {key: _read_speech(r, messages_table, key) for key in _MESSAGE_KEYS}
+        if all(value is not None for value in speeches.values()):
+            messages = PersonaMessages(**speeches)
 
     # --- [voice] 読み上げの声 ---
     voice: PersonaVoice | None = None
@@ -388,11 +477,17 @@ def _load_one(folder: Path, where: str) -> tuple[Persona | None, list[str]]:
         if speaker_id is not None and credit_name is not None:
             voice = PersonaVoice(speaker_id=speaker_id, credit_name=credit_name)
 
+    # --- [call_names] ほかのキャラの呼び方、[readings] 読み上げの読み方(どちらも任意) ---
+    call_names = _read_text_table(r, data, "call_names")
+    readings = _read_text_table(r, data, "readings")
+
     # --- [emotions.○○] 感情ごとの声 ---
     emotions: tuple[Emotion, ...] | None = None
     emotions_table = r.table(data, "emotions")
     if emotions_table is not None:
         emotions = _read_emotions(r, emotions_table)
+    if messages is not None and emotions is not None:
+        _check_speech_emotions(r, messages, {e.id for e in emotions})
 
     if r.problems:
         return None, r.problems
@@ -413,6 +508,8 @@ def _load_one(folder: Path, where: str) -> tuple[Persona | None, list[str]]:
         embed_color=embed_color,
         avatar_path=avatar_path,
         emotions=emotions,
+        call_names=call_names,
+        readings=readings,
     )
     return persona, []
 
@@ -480,6 +577,27 @@ def load_personas(
     for command_name, ids in users.items():
         if len(ids) > 1:
             problems.append(f'command_name "{command_name}" が複数のキャラで使われています:{", ".join(ids)}')
+
+    # --- 呼び方:ほかのキャラの ID で書く ---
+    ids = {p.id for p in personas}
+    for persona in personas:
+        where = f"{dir_label}/{persona.id}/{PERSONA_FILE_NAME}"
+        if persona.id in persona.call_names:
+            problems.append(f'{where}: [call_names] に自分の ID "{persona.id}" は書けません(ほかのキャラの呼び方を書きます)')
+        for other_id in sorted(set(persona.call_names) - ids - {persona.id}):
+            # 無効にしたキャラや、消したキャラのこともあるので、止めずに知らせる
+            warnings.append(f'{where}: [call_names] の "{other_id}" というキャラはいません(無視します)')
+
+    # --- 読み方:同じ言葉に違う読み方を書かない(どのキャラが話すときにも同じ読み方を使うため) ---
+    seen_readings: dict[str, tuple[str, str]] = {}  # 言葉 → (読み, 書いたキャラ ID)
+    for persona in personas:
+        for word, reading in persona.readings.items():
+            if word in seen_readings and seen_readings[word][0] != reading:
+                problems.append(
+                    f'[readings] の "{word}" の読み方が、キャラによって違います:'
+                    f'{seen_readings[word][1]} は "{seen_readings[word][0]}"、{persona.id} は "{reading}"'
+                )
+            seen_readings.setdefault(word, (reading, persona.id))
 
     # --- 表示名の重複チェック ---
     # 会話の履歴では、ボットの発言がどのキャラのものかを表示名で見分けるため、重なってはいけない

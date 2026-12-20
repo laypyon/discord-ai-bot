@@ -8,6 +8,8 @@
   分からないとき(表示名を変えた、キャラを消したなど)は「(ボット)」とする。
 - スラッシュコマンドの質問文はチャンネルに残らないので、回答の Embed の先頭に載せた
   引用(> ○○さん:質問)から取り出す。引用を作る関数もここに置き、作る側と読む側で形をそろえる。
+- 回答の各文の先頭には「（喜び）」のような感情名が付いている。Gemini に渡すときは取り除く
+  (本文に感情名をまねて書かないようにするため)。付ける関数もここに置き、形をそろえる。
 - 読めなかったとき(権限がないなど)は、履歴なしで答える。ボットは落とさない。
 - /history_clear で置いた「会話の区切り」より前のメッセージは読まない(メッセージは消さない)。
 
@@ -17,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -92,6 +95,27 @@ def parse_answer_body(body: str) -> tuple[str | None, str | None, str]:
 
 
 # ------------------------------------------------------------
+# 文の先頭の感情名(例:「（喜び）日本一高い山ですね。」)
+# ------------------------------------------------------------
+
+# 感情名を囲む括弧(全角)
+_EMOTION_OPEN = "（"
+_EMOTION_CLOSE = "）"
+# 行の先頭の「（感情名）」。感情名は 1〜20 文字で、括弧や改行を含まない
+_EMOTION_LABEL = re.compile(rf"^{_EMOTION_OPEN}[^{_EMOTION_OPEN}{_EMOTION_CLOSE}\n]{{1,20}}{_EMOTION_CLOSE}", re.MULTILINE)
+
+
+def format_emotion_line(label: str, text: str) -> str:
+    """1 文の先頭に感情名を付ける。例:「（喜び）日本一高い山ですね。」"""
+    return f"{_EMOTION_OPEN}{label}{_EMOTION_CLOSE}{text}"
+
+
+def strip_emotion_labels(text: str) -> str:
+    """各行の先頭の感情名を取り除く(format_emotion_line で付けたもの)。"""
+    return _EMOTION_LABEL.sub("", text)
+
+
+# ------------------------------------------------------------
 # メッセージ 1 件を履歴の行にする
 # ------------------------------------------------------------
 
@@ -144,6 +168,8 @@ def message_to_lines(
         asker, question, answer = parse_answer_body(embed.description)
         if asker and question:
             lines.append(HistoryLine(asker, shorten(question, max_chars)))
+        # 文の先頭の感情名は、Gemini に渡さない
+        answer = strip_emotion_labels(answer).strip()
         if answer:
             lines.append(HistoryLine(speaker, shorten(answer, max_chars)))
     # Embed ではなく普通の文で送った発言(今は使っていないが、念のため)

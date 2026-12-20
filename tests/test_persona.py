@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from app import config
-from app.persona import PersonaError, load_personas
+from app.persona import PersonaError, Sentence, load_personas
 
 
 def problems_of(personas_dir: Path, **kwargs) -> list[str]:
@@ -38,7 +38,7 @@ def test_正しいキャラを名前順に読み込める(personas_dir, make_per
     alice = result.personas[0]
     assert alice.command_name == "ask_alice"
     assert alice.embed_color == 0x123ABC
-    assert alice.messages.error == "エラー"
+    assert alice.messages.error == (Sentence("エラー", "normal"),)  # ただの文字列は「normal」の 1 文
     assert alice.voice.speaker_id == 1
     assert alice.avatar_path is None
     assert result.warnings == []
@@ -462,3 +462,93 @@ def test_調整の値は整数で書いてもよい(personas_dir, make_persona):
     alice = load_personas(personas_dir).personas[0]
 
     assert alice.emotion("loud").adjustment.volume == 2.0
+
+
+# ------------------------------------------------------------
+# 固定のセリフ [messages] の感情
+# ------------------------------------------------------------
+
+
+def _messages(**change) -> dict:
+    base = {"rate_limited": "混雑中", "error": "エラー", "tts_unavailable": "読み上げ不可", "cooldown": "少し待って"}
+    return {**base, **change}
+
+
+def test_セリフは文ごとに感情を書ける(personas_dir, make_persona):
+    make_persona(
+        "alice",
+        change={"messages": _messages(error=[{"emotion": "joy", "text": "あら。"}, {"emotion": "normal", "text": "もう一度。"}])},
+    )
+
+    alice = load_personas(personas_dir).personas[0]
+
+    assert alice.messages.error == (Sentence("あら。", "joy"), Sentence("もう一度。", "normal"))
+
+
+def test_セリフの感情や書き方の誤りはまとめて出る(personas_dir, make_persona):
+    make_persona(
+        "alice",
+        change={
+            "messages": _messages(
+                error=[{"emotion": "anger", "text": "む。"}, {"emotion": "joy", "txt": "x"}],
+                cooldown=[],
+                rate_limited=["ただの文字列"],
+            )
+        },
+    )
+
+    problems = [p.split(": ", 1)[1] for p in problems_of(personas_dir)]
+
+    assert problems == [
+        "messages.rate_limited の 1 文目 は { emotion = \"…\", text = \"…\" } の形で書いてください",
+        "messages.error の 2 文目 に知らない項目があります:txt(書ける項目:emotion, text)",
+        '必須項目 "messages.error の 2 文目の text" がありません',
+        '"messages.cooldown" は文字列か、{ emotion = "…", text = "…" } の並びで書いてください',
+    ]
+
+
+def test_セリフにない感情を書くとエラー(personas_dir, make_persona):
+    make_persona("alice", change={"messages": _messages(error=[{"emotion": "anger", "text": "む。"}])})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert 'messages.error の 1 文目の emotion "anger" は [emotions.○○] にありません' in problems[0]
+
+
+# ------------------------------------------------------------
+# ほかのキャラの呼び方 [call_names]、読み上げの読み方 [readings]
+# ------------------------------------------------------------
+
+
+def test_呼び方と読み方を読み込める(personas_dir, make_persona):
+    make_persona("alice", change={"call_names": {"bob": "ボブさん"}, "readings": {"亜利寿": "ありす"}})
+    make_persona("bob")
+
+    alice, bob = load_personas(personas_dir).personas
+
+    assert alice.call_names == {"bob": "ボブさん"}
+    assert alice.readings == {"亜利寿": "ありす"}
+    assert bob.call_names == {} and bob.readings == {}  # 書かなければ空
+
+
+def test_いないキャラの呼び方は警告だけ(personas_dir, make_persona):
+    make_persona("alice", change={"call_names": {"carol": "キャロル"}})
+
+    result = load_personas(personas_dir)
+
+    assert result.warnings == ['personas/alice/persona.toml: [call_names] の "carol" というキャラはいません(無視します)']
+
+
+def test_呼び方と読み方の誤りはエラー(personas_dir, make_persona):
+    make_persona("alice", change={"call_names": {"alice": "私"}, "readings": {"亜利寿": "ありす"}})
+    make_persona("bob", change={"readings": {"亜利寿": "ありじゅ"}})
+    make_persona("carol", change={"call_names": {"bob": ""}})
+
+    problems = problems_of(personas_dir)
+
+    assert problems == [
+        'personas/carol/persona.toml: [call_names] の "bob" は空でない文字列で書いてください',
+        'personas/alice/persona.toml: [call_names] に自分の ID "alice" は書けません(ほかのキャラの呼び方を書きます)',
+        '[readings] の "亜利寿" の読み方が、キャラによって違います:alice は "ありす"、bob は "ありじゅ"',
+    ]

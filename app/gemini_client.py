@@ -3,7 +3,8 @@ Gemini とのやり取り。
 
 - キャラの system_prompt に、コード側の共通ルール(二人称、最大文字数など)を足して「システム指示」にする。
 - /talk(キャラ同士の会話)では、質問への回答ではなく「会話の自分の番の発言」をさせるので、別の共通ルールを使う。
-- Gemini に質問を送り、回答の文字列を受け取る。
+- Gemini に質問を送り、回答を「文と感情の組」の並び(Speech)で受け取る。
+  JSON の形(スキーマ)を指定して返してもらい、感情はキャラの [emotions.○○] の中から選ばせる。
 - 失敗したときは、種類に応じて GeminiRateLimited(利用制限・混雑)か GeminiError(その他)を出す。
   キャラのセリフに置き換えるのは bot.py の役目(ここではキャラの言葉を扱わない)。
 
@@ -14,15 +15,17 @@ Gemini とのやり取り。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from google import genai
 from google.genai import errors, types
 
 from app.config import GeminiSettings
 from app.history import HistoryLine, format_history
-from app.persona import Persona
+from app.persona import NORMAL_EMOTION, Persona, Sentence, Speech
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +55,12 @@ RETRY_LATER_CODES = (429, 503)
 # 「リクエストそのものが誤っている」エラーの HTTP ステータスコード(やり直しても直らない)
 REQUEST_ERROR_CODES = (400, 401, 403)
 
+T = TypeVar("T")
+
+
+class InvalidResponse(ValueError):
+    """Gemini の回答が、指定した形(JSON)になっていなかった。"""
+
 
 # ------------------------------------------------------------
 # Gemini に渡す指示を作る
@@ -62,14 +71,98 @@ REQUEST_ERROR_CODES = (400, 401, 403)
 OTHERS_HEADING = "# 同じ質問への、ほかのキャラの回答(先に答えた順)"
 
 
+def build_call_name_rules(call_names: dict[str, str] | None) -> list[str]:
+    """
+    ほかのキャラの呼び方の共通ルール。call_names は「表示名 → 呼び方」(persona.toml の [call_names] から bot.py が作る)。
+    """
+    return [f"「{name}」のことを呼ぶときは「{call}」と呼ぶこと。" for name, call in (call_names or {}).items()]
+
+
+def build_emotion_rules(persona: Persona) -> list[str]:
+    """
+    文ごとに感情を付けてもらうための共通ルール。感情の一覧はキャラの persona.toml から作る。
+    """
+    choices = "\n".join(f"  - {e.id}({e.label}):{e.description}" for e in persona.emotions)
+    return [
+        "返事は 1 文ずつに分け、文ごとに、その文を話すときの感情を次の一覧から 1 つ選ぶこと"
+        "(sentences の各要素の emotion に感情 ID、text に文を入れる)。"
+        f"特に感情を込めない文は {NORMAL_EMOTION} にすること。\n" + choices,
+        "text には文だけを書き、感情名や（ ）で囲んだ感情を書かないこと。",
+    ]
+
+
+def response_schema(persona: Persona) -> dict[str, Any]:
+    """
+    Gemini に返してもらう JSON の形(JSON Schema)。例:
+        {"sentences": [{"emotion": "normal", "text": "高さは3776mです。"},
+                       {"emotion": "joy", "text": "一度は登ってみたいですね。"}]}
+    emotion はキャラの感情 ID だけを選べるようにする(enum)。
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "sentences": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "emotion": {"type": "string", "enum": persona.emotion_ids(), "description": "この文の感情 ID"},
+                        "text": {"type": "string", "description": "1 文"},
+                    },
+                    "required": ["emotion", "text"],
+                },
+            }
+        },
+        "required": ["sentences"],
+    }
+
+
+def parse_speech(text: str, persona: Persona) -> Speech:
+    """
+    Gemini の回答(JSON の文字列)を、文と感情の組の並びにする。
+    公式の勧めに従い、形が指定どおりかをコード側でも確かめる。おかしければ InvalidResponse を出す。
+    知らない感情 ID は normal にする(読み上げや表示を止めないため)。空の文は捨てる。
+    """
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise InvalidResponse("JSON として読めない") from e
+    items = data.get("sentences") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise InvalidResponse("sentences がない")
+    known = set(persona.emotion_ids())
+    sentences = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            raise InvalidResponse("文の形が違う")
+        sentence_text = item["text"].strip()
+        if not sentence_text:
+            continue
+        emotion = item.get("emotion")
+        if emotion not in known:
+            log.info("%s:知らない感情 %r が返ってきたので、%s にします", persona.display_name, emotion, NORMAL_EMOTION)
+            emotion = NORMAL_EMOTION
+        sentences.append(Sentence(sentence_text, emotion))
+    if not sentences:
+        raise InvalidResponse("文が 1 つもない")
+    return tuple(sentences)
+
+
 def build_system_instruction(
-    persona: Persona, asker_name: str, max_chars: int, voice: bool = False, others: bool = False
+    persona: Persona,
+    asker_name: str,
+    max_chars: int,
+    voice: bool = False,
+    others: bool = False,
+    call_names: dict[str, str] | None = None,
 ) -> str:
     """
     キャラの system_prompt の後ろに、コード側の共通ルールを付け足す。
     共通ルールは全キャラ共通なので、キャラの口調に関係のない、指示だけの文にする。
     voice=True(ボイスチャンネルで読み上げるとき)は、読み上げ向けのルールも足す。
     others=True(/askall で、先に答えたキャラの回答があるとき)は、その扱い方のルールも足す。
+    call_names は、ほかのキャラの呼び方(表示名 → 呼び方)。
     """
     rules = [
         f"質問者のことは「{persona.second_person}」と呼ぶこと。",
@@ -87,8 +180,10 @@ def build_system_instruction(
             f"「{OTHERS_HEADING[2:]}」は、同じ質問に先に答えた別の人物の回答である。"
             "読んだうえで答え、必要なら触れてもよいが、同じ内容のくり返しは避け、自分の考えと口調で答えること。"
         )
+    rules += build_call_name_rules(call_names)
     if voice:
         rules.append("回答は" + _VOICE_RULE)
+    rules += build_emotion_rules(persona)
     return persona.system_prompt + "\n\n# 共通ルール\n" + "\n".join(f"- {rule}" for rule in rules)
 
 
@@ -131,10 +226,12 @@ def build_talk_instruction(
     turn_index: int,
     total_turns: int,
     voice: bool = False,
+    call_names: dict[str, str] | None = None,
 ) -> str:
     """
     /talk で、キャラの system_prompt の後ろに付け足す「会話用」の共通ルール。
     turn_index は 0 から数えた発言の番号、total_turns は会話全体の発言の数。
+    call_names は、ほかのキャラの呼び方(表示名 → 呼び方)。
     """
     rules = [
         f"今、{'・'.join(partner_names)} と、{requester_name} さんが出したお題について会話している。",
@@ -151,8 +248,10 @@ def build_talk_instruction(
         rules.append("これは会話の最初の発言。お題について話を切り出すこと。")
     elif turn_index == total_turns - 1:
         rules.append("これは会話の最後の発言。会話を自然に締めくくること。")
+    rules += build_call_name_rules(call_names)
     if voice:
         rules.append("発言は" + _VOICE_RULE)
+    rules += build_emotion_rules(persona)
     return persona.system_prompt + "\n\n# 共通ルール\n" + "\n".join(f"- {rule}" for rule in rules)
 
 
@@ -202,6 +301,24 @@ def truncate_answer(text: str, max_chars: int) -> str:
     return head + "…"
 
 
+def truncate_speech(speech: Speech, max_chars: int) -> Speech:
+    """
+    文の並びを、合計の文字数が max_chars 以内になるように切り詰める(Gemini が指示を守らなかったときの安全策)。
+    入りきる文だけを残す。1 文目だけで超えるときは、その文を truncate_answer で短くする。
+    """
+    kept: list[Sentence] = []
+    total = 0
+    for sentence in speech:
+        if total + len(sentence.text) > max_chars:
+            break
+        kept.append(sentence)
+        total += len(sentence.text)
+    if not kept:
+        first = speech[0]
+        kept = [Sentence(truncate_answer(first.text, max_chars), first.emotion)]
+    return tuple(kept)
+
+
 # ------------------------------------------------------------
 # Gemini を呼ぶ係
 # ------------------------------------------------------------
@@ -216,9 +333,18 @@ class GeminiClient:
         # 公式 SDK(google-genai)のクライアント。非同期版(.aio)を使うので、待っている間もボットは止まらない
         self._client = client if client is not None else genai.Client(api_key=api_key)
 
-    async def generate(self, system_instruction: str, contents: str) -> str:
+    async def generate(
+        self,
+        system_instruction: str,
+        contents: str,
+        schema: dict[str, Any] | None = None,
+        parse: Callable[[str], T] | None = None,
+    ) -> T:
         """
-        Gemini に問い合わせ、回答の文字列を返す。
+        Gemini に問い合わせ、回答を返す。
+        schema を渡すと、その JSON の形で返してもらう。parse は回答の文字列を読み取る関数で、
+        形がおかしいとき(InvalidResponse)は「回答を得られなかった」として扱う(予備のモデルでやり直す)。
+        parse を省略すると、回答の文字列をそのまま返す。
         本命のモデルで回答を得られなかったとき(タイムアウト、利用制限、混雑、空の回答など)は、
         予備のモデル(fallback_models)で書いた順にやり直す。
         ただし API キーの誤りなど(GeminiRequestError)は、どのモデルでも同じなのでやり直さない。
@@ -232,9 +358,16 @@ class GeminiClient:
         errors_seen: list[GeminiError] = []
         for i, model in enumerate(models):
             try:
-                text = await self._generate_once(model, system_instruction, contents)
+                text = await self._generate_once(model, system_instruction, contents, schema)
+                result = parse(text) if parse is not None else text
             except GeminiRequestError:
                 raise
+            except InvalidResponse as e:
+                log.warning("%s の回答が指定した形になっていませんでした(%s)", model, e)
+                errors_seen.append(GeminiError("形の違う回答"))
+                if i + 1 < len(models):
+                    log.info("%s で回答を得られなかったため、%s でやり直します", model, models[i + 1])
+                continue
             except GeminiError as e:
                 errors_seen.append(e)
                 if i + 1 < len(models):
@@ -242,7 +375,7 @@ class GeminiClient:
                 continue
             if i > 0:
                 log.info("予備のモデル %s で回答を得ました", model)
-            return text
+            return result
 
         # すべてのモデルで回答を得られなかった
         log.warning("すべてのモデル(%s)で回答を得られませんでした", ", ".join(models))
@@ -250,12 +383,19 @@ class GeminiClient:
             raise GeminiRateLimited("すべてのモデルが利用制限または混雑")
         raise errors_seen[-1]
 
-    async def _generate_once(self, model: str, system_instruction: str, contents: str) -> str:
-        """1 つのモデルに 1 回だけ問い合わせる。"""
+    async def _generate_once(
+        self, model: str, system_instruction: str, contents: str, schema: dict[str, Any] | None = None
+    ) -> str:
+        """1 つのモデルに 1 回だけ問い合わせる。schema があれば、その JSON の形で返してもらう。"""
+        structured: dict[str, Any] = {}
+        if schema is not None:
+            # 構造化出力:JSON で、決めた形(JSON Schema)どおりに返してもらう
+            structured = {"response_mime_type": "application/json", "response_json_schema": schema}
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             # Gemini 3 系では temperature などは使わず、考える深さを thinking_level で指定する
             thinking_config=types.ThinkingConfig(thinking_level=self.settings.thinking_level.upper()),
+            **structured,
         )
         try:
             # 決めた秒数を過ぎたら待つのをやめる(Discord の「考え中」表示は 15 分まで続けられるが、待たせすぎないため)
@@ -302,16 +442,19 @@ class GeminiClient:
         history: list[HistoryLine] | None = None,
         voice: bool = False,
         others: list[HistoryLine] | None = None,
-    ) -> str:
+        call_names: dict[str, str] | None = None,
+    ) -> Speech:
         """
-        キャラとして質問に答えさせ、最大文字数に収めた回答を返す。
+        キャラとして質問に答えさせ、最大文字数に収めた回答(文と感情の組の並び)を返す。
         history は会話の履歴(古い順)。voice=True なら読み上げ向けに答えさせる。
         others は /askall で、同じ質問に先に答えたキャラの回答(先に答えた順)。
         """
-        system_instruction = build_system_instruction(persona, asker_name, max_chars, voice=voice, others=bool(others))
+        system_instruction = build_system_instruction(
+            persona, asker_name, max_chars, voice=voice, others=bool(others), call_names=call_names
+        )
         contents = build_contents(history or [], asker_name, question, others)
-        answer = await self.generate(system_instruction, contents)
-        return truncate_answer(answer, max_chars)
+        speech = await self._generate_speech(persona, system_instruction, contents)
+        return truncate_speech(speech, max_chars)
 
     async def talk(
         self,
@@ -325,14 +468,25 @@ class GeminiClient:
         history: list[HistoryLine] | None = None,
         transcript: list[HistoryLine] | None = None,
         voice: bool = False,
-    ) -> str:
+        call_names: dict[str, str] | None = None,
+    ) -> Speech:
         """
-        /talk:お題についての会話で、キャラの「自分の番の発言」を 1 つ作らせ、最大文字数に収めて返す。
+        /talk:お題についての会話で、キャラの「自分の番の発言」を 1 つ作らせ、最大文字数に収めて返す
+        (文と感情の組の並び)。
         transcript はこのお題でのそれまでの発言(古い順)、history はチャンネルの履歴(古い順)。
         """
         system_instruction = build_talk_instruction(
-            persona, requester_name, partner_names, max_chars, turn_index, total_turns, voice=voice
+            persona, requester_name, partner_names, max_chars, turn_index, total_turns, voice=voice,
+            call_names=call_names,
         )
         contents = build_talk_contents(history or [], requester_name, topic, transcript or [], persona.display_name)
-        answer = await self.generate(system_instruction, contents)
-        return truncate_answer(answer, max_chars)
+        speech = await self._generate_speech(persona, system_instruction, contents)
+        return truncate_speech(speech, max_chars)
+
+    async def _generate_speech(self, persona: Persona, system_instruction: str, contents: str) -> Speech:
+        """文と感情の組の並びで返してもらう(感情はキャラの [emotions.○○] から選ばせる)。"""
+        return await self.generate(
+            system_instruction, contents,
+            schema=response_schema(persona),
+            parse=lambda text: parse_speech(text, persona),
+        )

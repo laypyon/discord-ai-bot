@@ -75,6 +75,17 @@ def clean_for_speech(text: str) -> str:
     return _SPACES.sub(" ", text).strip()
 
 
+def apply_readings(text: str, readings: dict[str, str]) -> str:
+    """
+    読み方の決まった言葉を、読み(ひらがななど)に置き換える(persona.toml の [readings])。
+    例:{"怜月": "れいげつ"} なら「怜月さん」→「れいげつさん」(VOICEVOX が「れえつき」と読み違えるため)。
+    長い言葉から置き換える(短い言葉が、長い言葉の一部を先に置き換えてしまわないように)。
+    """
+    for word in sorted(readings, key=len, reverse=True):
+        text = text.replace(word, readings[word])
+    return text
+
+
 # ------------------------------------------------------------
 # 感情に合わせた声の調整
 # ------------------------------------------------------------

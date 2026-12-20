@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,7 +25,15 @@ def _toml_value(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        # 並びの中の表は { emotion = "joy", text = "…" } の形(インラインテーブル)で書く
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items()) + " }"
     raise TypeError(f"テスト用の TOML に書けない値です: {value!r}")
+
+
+def _toml_key(key: str) -> str:
+    """英数字・_・- だけのキーはそのまま、それ以外(日本語など)は "…" で囲む。"""
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key, ensure_ascii=False)
 
 
 def to_toml(data: dict[str, Any], prefix: str = "") -> str:
@@ -35,7 +44,7 @@ def to_toml(data: dict[str, Any], prefix: str = "") -> str:
         if isinstance(value, dict):
             tables.append((f"{prefix}{key}", value))
         else:
-            lines.append(f"{key} = {_toml_value(value)}")
+            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     text = "\n".join(lines) + "\n" if lines else ""
     for name, table in tables:
         text += f"\n[{name}]\n" + to_toml(table, prefix=f"{name}.")

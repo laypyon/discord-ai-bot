@@ -26,18 +26,26 @@ from app.bot import (
 )
 from app.gemini_client import GeminiError, GeminiRateLimited
 from app.history import HistoryLine
-from app.persona import load_personas
+from app.persona import Sentence, load_personas
+
+
+def as_speech(answer):
+    """テスト用:文字列なら「normal」の 1 文にする(文と感情の組の並びならそのまま)。"""
+    return (Sentence(answer),) if isinstance(answer, str) else answer
 
 
 class FakeGemini:
-    """本物の Gemini の代わり。決めた答えを返すか、決めたエラーを出す。"""
+    """
+    本物の Gemini の代わり。決めた答えを返すか、決めたエラーを出す。
+    答えは文字列で決めてよい(「normal」の 1 文として返す)。
+    """
 
     def __init__(self, answer: str = "テストの回答", error: Exception | None = None) -> None:
         self.answer = answer
         self.error = error
         self.calls: list[dict] = []
 
-    async def ask(self, persona, asker_name, question, max_chars, history=None, voice=False, others=None):
+    async def ask(self, persona, asker_name, question, max_chars, history=None, voice=False, others=None, call_names=None):
         call = {
             "persona": persona.id,
             "asker": asker_name,
@@ -48,13 +56,15 @@ class FakeGemini:
         }
         if others is not None:  # /askall で、先に答えたキャラの回答が渡されたときだけ記録する
             call["others"] = others
+        if call_names:  # ほかのキャラの呼び方が決まっているときだけ記録する
+            call["call_names"] = call_names
         self.calls.append(call)
         if self.error is not None:
             raise self.error
-        return self.answer
+        return as_speech(self.answer)
 
     async def talk(self, persona, requester_name, topic, partner_names, max_chars, turn_index, total_turns,
-                   history=None, transcript=None, voice=False):
+                   history=None, transcript=None, voice=False, call_names=None):
         self.calls.append(
             {
                 "persona": persona.id,
@@ -65,11 +75,12 @@ class FakeGemini:
                 "turn": (turn_index, total_turns),
                 "transcript": transcript,
                 "voice": voice,
+                "call_names": call_names,
             }
         )
         if self.error is not None:
             raise self.error
-        return self.answer
+        return as_speech(self.answer)
 
 
 class ScriptedGemini(FakeGemini):
@@ -257,7 +268,7 @@ def test_まず考え中を出してからGeminiの回答を送る(personas):
     interaction = run_answer(bot, personas[0], question="今日の予定は？")
 
     interaction.response.defer.assert_awaited_once_with(thinking=True)
-    assert sent_description(interaction) == "> 山田さん:今日の予定は？\n\nこれが回答です"
+    assert sent_description(interaction) == "> 山田さん:今日の予定は？\n\n（普通）これが回答です"  # 文の先頭に感情名
     # メンションの通知を飛ばさない設定で送る(AllowedMentions は == で比べられないので、中身を比べる)
     assert interaction.followup.send.call_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     # Gemini にはキャラ・質問者・質問・テキスト用の最大文字数が渡る
@@ -271,7 +282,7 @@ def test_利用制限のときはキャラのrate_limitedセリフ(personas):
 
     interaction = run_answer(bot, personas[0])
 
-    assert sent_description(interaction).endswith("\n\n混雑中")
+    assert sent_description(interaction).endswith("\n\n（普通）混雑中")
 
 
 def test_その他のエラーのときはキャラのerrorセリフ(personas):
@@ -279,7 +290,7 @@ def test_その他のエラーのときはキャラのerrorセリフ(personas):
 
     interaction = run_answer(bot, personas[0])
 
-    assert sent_description(interaction).endswith("\n\nエラー")
+    assert sent_description(interaction).endswith("\n\n（普通）エラー")
 
 
 def test_想定外のエラーでも落ちずにerrorセリフ(personas):
@@ -287,7 +298,7 @@ def test_想定外のエラーでも落ちずにerrorセリフ(personas):
 
     interaction = run_answer(bot, personas[0])
 
-    assert sent_description(interaction).endswith("\n\nエラー")
+    assert sent_description(interaction).endswith("\n\n（普通）エラー")
 
 
 def test_Discordへの送信に失敗しても落ちない(personas):
@@ -377,10 +388,9 @@ def test_感情を指定するとその感情の声と調整で読み上げる(p
     tts, queue = FakeTTS(), FakeQueue()
     bot = CharacterBot(make_settings(), personas, FakeGemini(), tts=tts, voice_queue=queue)
     guild = MagicMock()
+    speech = (Sentence("やった！", "joy"), Sentence("ふつう。"), Sentence("なぞ。", "unknown"))
 
-    assert asyncio.run(bot.speak(guild, personas[0], "やった！", emotion_id="joy")) is True
-    assert asyncio.run(bot.speak(guild, personas[0], "ふつう。")) is True
-    assert asyncio.run(bot.speak(guild, personas[0], "なぞ。", emotion_id="unknown")) is True
+    assert asyncio.run(bot.speak_speech(guild, personas[0], speech)) is True
 
     # joy は声の種類(話者 ID 2)と速さを変える。指定なし・知らない感情は normal(いつもの声)
     assert [speaker for _, speaker in tts.calls] == [2, 1, 1]
@@ -411,8 +421,8 @@ def test_VOICEVOXが使えないときは文字の回答にセリフを添える
     asyncio.run(bot.answer(interaction, personas[0], "質問"))
 
     embed = interaction.followup.send.call_args.kwargs["embed"]
-    assert embed.description.endswith("\n\n回答です。")  # 回答はそのまま
-    assert [(f.name, f.value) for f in embed.fields] == [("読み上げ", "読み上げ不可")]
+    assert embed.description.endswith("\n\n（普通）回答です。")  # 回答はそのまま
+    assert [(f.name, f.value) for f in embed.fields] == [("読み上げ", "（普通）読み上げ不可")]
     assert embed.footer.text is None  # 読み上げていないのでクレジットなし
     assert queue.items == []
 
@@ -538,7 +548,7 @@ def test_連続で質問するとキャラのcooldownセリフを本人にだけ
     interaction.response.send_message = AsyncMock()
     asyncio.run(bot.answer(interaction, personas[1], "続けて質問"))  # 別のキャラでも同じ人なら待ってもらう
 
-    interaction.response.send_message.assert_awaited_once_with("少し待って", ephemeral=True)
+    interaction.response.send_message.assert_awaited_once_with("（普通）少し待って", ephemeral=True)
     interaction.followup.send.assert_not_called()
     assert len(gemini.calls) == 1  # Gemini には 2 回目を問い合わせない
 
@@ -556,7 +566,7 @@ def test_キャラの名前とアイコンで送れたら考え中の表示を�
 
     [(persona_id, embed)] = sender.sent
     assert persona_id == "bob"
-    assert embed.description == "> 山田さん:質問\n\n回答です"
+    assert embed.description == "> 山田さん:質問\n\n（普通）回答です"
     assert embed.author.name is None  # 送り主の欄にキャラの名前が出るので、Embed の名前欄は使わない
     assert embed.color == discord.Colour(0x123ABC)
     interaction.delete_original_response.assert_awaited_once()
@@ -691,8 +701,8 @@ def test_askallで質問の引用は1人目の回答にだけ載せる(personas)
 
     asyncio.run(bot.answer_all(fake_interaction(), "質問"))
 
-    assert sender.sent[0][1].description == "> 山田さん:質問\n\nbobの回答"
-    assert sender.sent[1][1].description == "aliceの回答"
+    assert sender.sent[0][1].description == "> 山田さん:質問\n\n（普通）bobの回答"
+    assert sender.sent[1][1].description == "（普通）aliceの回答"
 
 
 def test_askallで回答を得られなかったセリフは次のキャラに渡さない(personas):
@@ -737,7 +747,7 @@ def test_askallはクールダウンを1回の質問として数える(personas)
     asyncio.run(bot.answer_all(second, "質問"))
 
     # 2 回目は、その回の 1 人目(bob)の cooldown セリフを本人にだけ返す
-    second.response.send_message.assert_awaited_once_with("少し待って", ephemeral=True)
+    second.response.send_message.assert_awaited_once_with("（普通）少し待って", ephemeral=True)
     second.response.defer.assert_not_awaited()
 
 
@@ -785,8 +795,8 @@ def test_talkのお題は1発言目にだけ引用で載せる(personas):
 
     asyncio.run(bot.answer_talk(fake_interaction(), "休日の過ごし方", 2))
 
-    assert sender.sent[0][1].description == "> 山田さん:お題:休日の過ごし方\n\nb1"
-    assert sender.sent[1][1].description == "a1"
+    assert sender.sent[0][1].description == "> 山田さん:お題:休日の過ごし方\n\n（普通）b1"
+    assert sender.sent[1][1].description == "（普通）a1"
 
 
 def test_talkで1発言の文字数は設定の値(personas):
@@ -819,7 +829,7 @@ def test_talkで発言を得られなかったらセリフを送って会話を�
     asyncio.run(bot.answer_talk(fake_interaction(), "お題", 4))
 
     assert len(gemini.calls) == 2  # 3 発言目からは問い合わせない
-    assert sender.sent[1][1].description == "混雑中"  # alice の rate_limited セリフ
+    assert sender.sent[1][1].description == "（普通）混雑中"  # alice の rate_limited セリフ
 
 
 def test_talkはクールダウンを1回として数える(personas):
@@ -830,7 +840,7 @@ def test_talkはクールダウンを1回として数える(personas):
     asyncio.run(bot.answer_talk(first, "お題", 2))
     asyncio.run(bot.answer_talk(second, "お題", 2))
 
-    second.response.send_message.assert_awaited_once_with("少し待って", ephemeral=True)
+    second.response.send_message.assert_awaited_once_with("（普通）少し待って", ephemeral=True)
 
 
 def test_talkはキャラが1人だけなら案内して何もしない(personas):
@@ -855,3 +865,118 @@ def test_talkコマンドの引数(personas):
     assert turns["name"] == "turns" and turns["required"] is False  # 省略できる
     assert turns["min_value"] == 2
     assert turns["max_value"] == bot.settings.talk.max_turns
+
+
+# ------------------------------------------------------------
+# 文ごとの感情(段階 12)
+# ------------------------------------------------------------
+
+TWO_SENTENCES = (Sentence("高さは3776mです。"), Sentence("登ってみたいですね。", "joy"))
+
+
+def test_回答は1文ずつ改行し先頭に感情名を付ける(personas):
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES))
+
+    interaction = run_answer(bot, personas[0], question="富士山は？")
+
+    assert sent_description(interaction) == "> 山田さん:富士山は？\n\n（普通）高さは3776mです。\n（喜び）登ってみたいですね。"
+
+
+def test_読み上げは文ごとにその感情の声で_感情名は読まない(personas):
+    tts, queue = FakeTTS(), FakeQueue()
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES), tts=tts, voice_queue=queue)
+
+    asyncio.run(bot.answer(voice_interaction(), personas[0], "富士山は？"))
+
+    # joy は話者 ID 2・速さ 1.1(テスト用のキャラの設定)
+    assert tts.calls == [("高さは3776mです。", 1), ("登ってみたいですね。", 2)]
+    assert tts.adjustments[1].speed == 1.1
+    assert queue.items == [b"WAV", b"WAV"]
+
+
+def test_途中の文で読み上げできなければ1文も並べない(personas):
+    class FailSecond(FakeTTS):
+        async def synthesize(self, text, speaker_id, adjustment=None):
+            if self.calls:
+                self.available = False
+            return await super().synthesize(text, speaker_id, adjustment)
+
+    queue = FakeQueue()
+    bot = CharacterBot(make_settings(), personas, FakeGemini(), tts=FailSecond(), voice_queue=queue)
+
+    assert asyncio.run(bot.speak_speech(MagicMock(), personas[0], TWO_SENTENCES)) is False
+    assert queue.items == []  # 中途半端に読み上げない
+
+
+def test_askallでほかのキャラには感情名を付けずに渡す(personas):
+    gemini = ScriptedGemini([TWO_SENTENCES, "aliceの回答"])
+    bot = askall_bot(personas, gemini)
+
+    asyncio.run(bot.answer_all(fake_interaction(), "質問"))
+
+    assert gemini.calls[1]["others"] == [HistoryLine("テストbob", "高さは3776mです。登ってみたいですね。")]
+
+
+def test_固定のセリフも文ごとの感情で表示し読み上げる(personas_dir, make_persona):
+    make_persona(
+        "alice",
+        change={
+            "messages": {
+                "rate_limited": [{"emotion": "joy", "text": "混んでる。"}, {"emotion": "normal", "text": "待ってね。"}],
+                "error": "エラー",
+                "tts_unavailable": "読み上げ不可",
+                "cooldown": "少し待って",
+            }
+        },
+    )
+    alice = load_personas(personas_dir).personas[0]
+    tts, queue = FakeTTS(), FakeQueue()
+    bot = CharacterBot(make_settings(), [alice], FakeGemini(error=GeminiRateLimited("429")), tts=tts, voice_queue=queue)
+    interaction = voice_interaction()
+
+    asyncio.run(bot.answer(interaction, alice, "質問"))
+
+    assert sent_description(interaction).endswith("\n\n（喜び）混んでる。\n（普通）待ってね。")
+    assert tts.calls == [("混んでる。", 2), ("待ってね。", 1)]
+
+
+# ------------------------------------------------------------
+# ほかのキャラの呼び方・読み上げの読み方
+# ------------------------------------------------------------
+
+
+@pytest.fixture
+def named_personas(personas_dir, make_persona):
+    make_persona("alice", change={"call_names": {"bob": "ボブ殿", "carol": "いない人"}})
+    make_persona("bob", change={"readings": {"亜利寿": "ありす"}})
+    return load_personas(personas_dir).personas
+
+
+def test_ほかのキャラの呼び方を表示名で渡す(named_personas):
+    alice, bob = named_personas
+    gemini = FakeGemini()
+    bot = CharacterBot(make_settings(), named_personas, gemini)
+
+    assert bot.call_names_for(alice) == {"テストbob": "ボブ殿"}  # いないキャラは渡さない
+    assert bot.call_names_for(bob) == {}
+    run_answer(bot, alice)
+    assert gemini.calls[0]["call_names"] == {"テストbob": "ボブ殿"}
+
+
+def test_talkでもほかのキャラの呼び方を渡す(named_personas):
+    gemini = ScriptedGemini(["b1", "a1"])
+    bot = askall_bot(named_personas, gemini)
+
+    asyncio.run(bot.answer_talk(fake_interaction(), "お題", 2))
+
+    assert [c["call_names"] for c in gemini.calls] == [{}, {"テストbob": "ボブ殿"}]  # bob → alice の順
+
+
+def test_読み上げではどのキャラの読み方も使う(named_personas):
+    alice = named_personas[0]
+    tts = FakeTTS()
+    bot = CharacterBot(make_settings(), named_personas, FakeGemini(), tts=tts, voice_queue=FakeQueue())
+
+    asyncio.run(bot.speak_speech(MagicMock(), alice, (Sentence("亜利寿です。"),)))
+
+    assert tts.calls == [("ありすです。", 1)]  # bob の persona.toml に書いた読み方を、alice が話すときも使う

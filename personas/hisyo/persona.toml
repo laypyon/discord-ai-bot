@@ -63,16 +63,36 @@ system_prompt = """
 """
 
 [messages]
-rate_limited = "申し訳ありません。ただいま問い合わせが立て込んでおります。少し時間を置いてから、改めてお声がけいただけますか。"
-error = "……失礼いたしました。処理中に問題が発生したようです。お手数ですが、もう一度お申し付けください。"
-tts_unavailable = "申し訳ありません。ただいま声でお伝えすることができません。文面にてご確認ください。"
-cooldown = "少々お待ちください。前のご依頼を整理しておりますので、数秒後に改めてお願いいたします。"
+# 文ごとに感情を付けています(1 文ずつ表示し、その感情の声で読み上げます)
+rate_limited = [
+  { emotion = "sadness", text = "申し訳ありません。" },
+  { emotion = "normal", text = "ただいま問い合わせが立て込んでおります。" },
+  { emotion = "normal", text = "少し時間を置いてから、改めてお声がけいただけますか。" },
+]
+error = [
+  { emotion = "confusion", text = "……失礼いたしました。" },
+  { emotion = "serious", text = "処理中に問題が発生したようです。" },
+  { emotion = "normal", text = "お手数ですが、もう一度お申し付けください。" },
+]
+tts_unavailable = [
+  { emotion = "sadness", text = "申し訳ありません。" },
+  { emotion = "sadness", text = "ただいま声でお伝えすることができません。" },
+  { emotion = "normal", text = "文面にてご確認ください。" },
+]
+cooldown = [
+  { emotion = "normal", text = "少々お待ちください。" },
+  { emotion = "normal", text = "前のご依頼を整理しておりますので、数秒後に改めてお願いいたします。" },
+]
 
 [voice]
 # もち子さん(ノーマル)。2026-12-20 に VOICEVOX 0.26.2 で確認
 # クレジットは利用規約で指定された書き方。規約:https://vtubermochio.wixsite.com/mochizora/利用規約
 voicevox_speaker_id = 20   # ノーマル(もち子さんの声の種類:泣き 77・怒り 78・喜び 79・のんびり 80。のんびりは語尾が上がって聞こえるので使っていない)
 credit_name = "VOICEVOX:もち子(cv 明日葉よもぎ)"
+
+# ほかのキャラの呼び方(キャラ ID = "呼び方")。/talk や /askall で、ほかのキャラを呼ぶときに使います
+[call_names]
+yoko = "怜月さん"
 
 # ------------------------------------------------------------
 # 感情ごとの声。[emotions.<感情 ID>] を 1 つずつ書きます(項目の説明は personas/_template/persona.toml)。
@@ -86,8 +106,9 @@ description = "感情を特に込めない、普通の説明や受け答え"
 label = "喜び"
 description = "嬉しい、幸せ、満足している。褒められた、良い結果が出たとき"
 speaker_id = 79   # 喜び
-# 喜びの声だけだとおっとりしすぎるため、少し高く・速く・抑揚を強くして明るくする
-pitch = 0.02
+# 喜びの声だけだとおっとりしすぎるため、少し速く・抑揚を強くして明るくする。
+# 高さは普通の声とそろえる(喜びの声はもともと少し高いので、その分 -0.035 下げる。VOICEVOX 0.26.2 で 3 つの文を比べた平均)
+pitch = -0.035
 speed = 1.06
 intonation = 1.20
 post_phoneme = -0.02

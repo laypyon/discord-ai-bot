@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,9 +20,12 @@ from app.gemini_client import (
     GeminiError,
     GeminiRateLimited,
     build_system_instruction,
+    build_talk_instruction,
+    parse_speech,
     truncate_answer,
+    truncate_speech,
 )
-from app.persona import load_personas
+from app.persona import Sentence, load_personas, speech_text
 
 
 @pytest.fixture
@@ -35,6 +39,22 @@ def response_with_text(text: str | None, finish_reason: str = "STOP") -> types.G
     parts = [types.Part(text=text)] if text is not None else None
     content = types.Content(role="model", parts=parts) if parts else None
     return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=finish_reason)])
+
+
+def speech_json(*sentences: tuple[str, str] | str) -> str:
+    """
+    Gemini が返す JSON の文字列を作る。文字列だけなら「normal」の文にする。
+    例:speech_json("こんにちは。", ("joy", "嬉しい。"))
+    """
+    items = [
+        {"emotion": "normal", "text": s} if isinstance(s, str) else {"emotion": s[0], "text": s[1]} for s in sentences
+    ]
+    return json.dumps({"sentences": items}, ensure_ascii=False)
+
+
+def answer_response(*sentences: tuple[str, str] | str) -> types.GenerateContentResponse:
+    """文と感情の組の JSON を返す、Gemini の返事。"""
+    return response_with_text(speech_json(*sentences))
 
 
 def make_client(
@@ -96,25 +116,29 @@ def test_切れ目が前のほうにしかないときは途中で切って三�
 
 
 def test_回答を受け取れる(persona):
-    client, generate = make_client(returns=response_with_text("こんにちは。"))
+    client, generate = make_client(returns=answer_response("こんにちは。", ("joy", "会えて嬉しい。")))
 
     answer = asyncio.run(client.ask(persona, "山田", "やあ", max_chars=100))
 
-    assert answer == "こんにちは。"
+    assert answer == (Sentence("こんにちは。", "normal"), Sentence("会えて嬉しい。", "joy"))
     kwargs = generate.call_args.kwargs
     assert kwargs["model"] == "main-model"  # 本命のモデルを使う
     assert kwargs["contents"] == "# 今回の質問\n[山田] やあ"  # 履歴なしなら今回の質問だけ
     assert kwargs["config"].system_instruction.startswith("あなたはアリスです。")
     assert kwargs["config"].thinking_config.thinking_level == types.ThinkingLevel.LOW
     assert kwargs["config"].temperature is None  # Gemini 3 系では temperature を使わない
+    # JSON の形を指定し、感情はキャラの感情 ID からだけ選ばせる
+    assert kwargs["config"].response_mime_type == "application/json"
+    item = kwargs["config"].response_json_schema["properties"]["sentences"]["items"]
+    assert item["properties"]["emotion"]["enum"] == ["normal", "joy"]
 
 
 def test_長い回答はコード側でも切り詰める(persona):
-    client, _ = make_client(returns=response_with_text("あ" * 200))
+    client, _ = make_client(returns=answer_response("あ" * 200))
 
     answer = asyncio.run(client.ask(persona, "山田", "やあ", max_chars=100))
 
-    assert len(answer) == 100
+    assert len(speech_text(answer)) == 100
 
 
 @pytest.mark.parametrize(
@@ -200,7 +224,8 @@ def called_models(generate: AsyncMock) -> list[str]:
 
 
 def ask(client: GeminiClient, persona) -> str:
-    return asyncio.run(client.ask(persona, "山田", "やあ", max_chars=100))
+    """質問して、回答を(感情を付けない)ふつうの文章で返す。"""
+    return speech_text(asyncio.run(client.ask(persona, "山田", "やあ", max_chars=100)))
 
 
 @pytest.mark.parametrize(
@@ -209,7 +234,7 @@ def ask(client: GeminiClient, persona) -> str:
     ids=["混雑", "利用制限", "サーバーの不調", "返事が来ない", "通信エラー", "空の回答"],
 )
 def test_本命で回答を得られなければ予備のモデルで答える(persona, first_failure):
-    client, generate = make_fallback_client([first_failure, response_with_text("予備の回答")])
+    client, generate = make_fallback_client([first_failure, answer_response("予備の回答")])
 
     assert ask(client, persona) == "予備の回答"
     assert called_models(generate) == ["main-model", "backup-1"]
@@ -217,7 +242,7 @@ def test_本命で回答を得られなければ予備のモデルで答える(p
 
 def test_予備は書いた順に試す(persona):
     client, generate = make_fallback_client(
-        [SLOW, BUSY, response_with_text("2つ目の予備の回答")], fallback_models=("backup-1", "backup-2")
+        [SLOW, BUSY, answer_response("2つ目の予備の回答")], fallback_models=("backup-1", "backup-2")
     )
 
     assert ask(client, persona) == "2つ目の予備の回答"
@@ -225,7 +250,7 @@ def test_予備は書いた順に試す(persona):
 
 
 def test_本命が答えれば予備は使わない(persona):
-    client, generate = make_fallback_client([response_with_text("本命の回答")])
+    client, generate = make_fallback_client([answer_response("本命の回答")])
 
     assert ask(client, persona) == "本命の回答"
     assert called_models(generate) == ["main-model"]
@@ -355,14 +380,88 @@ def test_会話でも読み上げ向けのルールを足せる(personas_dir, ma
 def test_talkは最大文字数に収めた発言を返す(persona):
     from app.history import HistoryLine
 
-    client, generate = make_client(returns=response_with_text("あ" * 50))
+    client, generate = make_client(returns=answer_response("あ" * 50))
 
-    text = asyncio.run(
+    speech = asyncio.run(
         client.talk(persona, "山田", "お題", ["テストbob"], max_chars=10, turn_index=0, total_turns=2,
                     transcript=[HistoryLine("テストbob", "やあ")])
     )
 
-    assert len(text) <= 10
+    assert len(speech_text(speech)) <= 10
     contents = generate.call_args.kwargs["contents"]
     assert "# このお題での会話(古い順)\n[テストbob] やあ" in contents
     assert contents.endswith("の発言")
+
+
+# ------------------------------------------------------------
+# 文ごとの感情(段階 12)
+# ------------------------------------------------------------
+
+
+def test_共通ルールで感情の一覧と選び方を伝える(persona):
+    for text in (
+        build_system_instruction(persona, asker_name="山田", max_chars=120),
+        build_talk_instruction(persona, "山田", ["b"], 100, 0, 2),
+    ):
+        assert "1 文ずつに分け" in text
+        assert "  - normal(普通):ふだんの受け答え" in text
+        assert "  - joy(喜び):嬉しいとき" in text
+
+
+def test_知らない感情はnormalにし空の文は捨てる(persona):
+    speech = parse_speech(speech_json(("angry", "む。"), "  ", ("joy", " やった。 ")), persona)
+
+    assert speech == (Sentence("む。", "normal"), Sentence("やった。", "joy"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["JSON ではない", "[]", '{"sentences": "文"}', '{"sentences": [{"emotion": "joy"}]}', '{"sentences": []}', '{"sentences": [{"emotion": "joy", "text": " "}]}'],
+    ids=["JSONでない", "配列", "文が文字列", "textがない", "文が0個", "空の文だけ"],
+)
+def test_形の違う回答は読み取れない(persona, text):
+    from app.gemini_client import InvalidResponse
+
+    with pytest.raises(InvalidResponse):
+        parse_speech(text, persona)
+
+
+def test_形の違う回答なら予備のモデルでやり直す(persona):
+    client, generate = make_fallback_client([response_with_text("JSON ではない"), answer_response("予備の回答")])
+
+    assert ask(client, persona) == "予備の回答"
+    assert called_models(generate) == ["main-model", "backup-1"]
+
+
+def test_全部のモデルが形の違う回答ならふつうのエラー(persona):
+    client, _ = make_fallback_client([response_with_text("x"), response_with_text("y")])
+
+    with pytest.raises(GeminiError) as excinfo:
+        ask(client, persona)
+    assert not isinstance(excinfo.value, GeminiRateLimited)
+
+
+def test_文の並びは入りきる文だけ残す():
+    speech = (Sentence("一文目。", "joy"), Sentence("二文目です。"), Sentence("三文目は入らない。"))
+
+    assert truncate_speech(speech, 10) == (Sentence("一文目。", "joy"), Sentence("二文目です。"))
+
+
+def test_1文目だけで長すぎるときはその文を短くする():
+    speech = (Sentence("あ" * 30, "joy"), Sentence("二文目。"))
+
+    result = truncate_speech(speech, 10)
+
+    assert len(result) == 1
+    assert result[0].emotion == "joy"
+    assert len(result[0].text) == 10
+
+
+def test_ほかのキャラの呼び方を共通ルールで伝える(persona):
+    names = {"テストbob": "ボブ殿"}
+
+    assert "「テストbob」のことを呼ぶときは「ボブ殿」と呼ぶこと。" in build_system_instruction(persona, "山田", 100, call_names=names)
+    assert "「テストbob」のことを呼ぶときは「ボブ殿」と呼ぶこと。" in build_talk_instruction(
+        persona, "山田", ["テストbob"], 100, 0, 2, call_names=names
+    )
+    assert "呼ぶときは「" not in build_system_instruction(persona, "山田", 100)  # 決めていなければ足さない

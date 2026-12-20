@@ -22,7 +22,7 @@ import sys
 
 from app import config
 from app.persona import PersonaError, load_personas
-from app.tts import TTSUnavailable, VoicevoxClient
+from app.tts import TTSUnavailable, VoicevoxClient, apply_readings
 
 # 見本の文。キャラのセリフではなく、声の違いを聞き比べるためだけの文(短すぎると違いが分かりにくい)
 SAMPLE_TEXT = "これは声の聞き比べ用の文です。今日の予定を確認しましょう。"
@@ -70,13 +70,15 @@ async def _make_files(args: argparse.Namespace) -> int:
     for old in out_dir.glob("*.wav"):
         old.unlink()
 
+    # 読み方はボットと同じく、全キャラの [readings] を使う
+    readings = {word: reading for p in personas for word, reading in p.readings.items()}
     tts = VoicevoxClient(settings.voicevox)
     files = []
     try:
         for number, emotion in enumerate(emotions, start=1):
             speaker_id = persona.speaker_id_for(emotion)
             try:
-                audio = await tts.synthesize(args.text, speaker_id, adjustment=emotion.adjustment)
+                audio = await tts.synthesize(apply_readings(args.text, readings), speaker_id, adjustment=emotion.adjustment)
             except TTSUnavailable:
                 print("VOICEVOX で音声を作れませんでした。VOICEVOX のアプリが起動しているか確認してください。")
                 return 1

@@ -9,6 +9,8 @@ Discord とのやり取り(ログイン、スラッシュコマンド)。
 - /talk で、お題についてキャラ同士が交互に話す(話し始めるキャラは毎回ランダム)。
 
 質問には Gemini で作った回答を、キャラの名前・色の Embed で返す。
+回答は文ごとに感情が付いている(段階 12)。各文の先頭に「（喜び）」のような感情名を付けて表示し、
+読み上げでは感情名は読まず、文ごとにその感情の声で読む。
 送り主はキャラの名前とアイコンにする(Webhook を使う。webhook_sender.py)。使えないときはボット本体の名前で送る。
 Gemini が使えないときは、キャラのセリフ(persona.toml の [messages])で返す。
 ボイスチャンネルにいるときは「音声モード」:短めに答えさせ、キャラの声で読み上げる。
@@ -33,9 +35,9 @@ from discord import app_commands
 
 from app.config import Settings
 from app.gemini_client import GeminiClient, GeminiError, GeminiRateLimited
-from app.history import CLEAR_MARKER_TITLE, HistoryLine, fetch_history, format_question_quote
-from app.persona import Persona
-from app.tts import TTSUnavailable, VoicevoxClient, clean_for_speech
+from app.history import CLEAR_MARKER_TITLE, HistoryLine, fetch_history, format_emotion_line, format_question_quote
+from app.persona import Persona, Speech, speech_text
+from app.tts import TTSUnavailable, VoicevoxClient, apply_readings, clean_for_speech
 from app.voice_queue import VoiceQueue
 from app.webhook_sender import WebhookSender
 
@@ -70,6 +72,15 @@ def build_answer_body(asker_name: str, question: str | None, answer: str) -> str
     if len(quote) > room:
         quote = quote[: max(room - 1, 0)] + "…"
     return (quote + separator + answer)[:EMBED_DESCRIPTION_MAX]
+
+
+def format_speech(persona: Persona, speech: Speech) -> str:
+    """
+    キャラの発言(文と感情の組の並び)を、表示用の文章にする。1 文ずつ改行し、先頭に感情名を付ける。例:
+        （普通）高さは3776mです。
+        （喜び）一度は登ってみたいですね。
+    """
+    return "\n".join(format_emotion_line(persona.emotion(s.emotion).label, s.text) for s in speech)
 
 
 def avatar_attachment_name(persona: Persona) -> str | None:
@@ -209,6 +220,8 @@ class CharacterBot(discord.Client):
         self.voice_queue = voice_queue if voice_queue is not None else VoiceQueue()
         self.sender = sender if sender is not None else WebhookSender()
         self.cooldown = UserCooldown(settings.limits.user_cooldown_seconds)
+        # 読み上げのときの読み方。どのキャラが話すときにも使うので、全キャラ分をまとめておく
+        self.readings = {word: reading for p in personas for word, reading in p.readings.items()}
         # /askall の順番を決めるための乱数(テストでは順番を決め打ちにするため差し替える)
         self.rng = random.Random()
         # スラッシュコマンドをまとめて管理する入れ物
@@ -349,7 +362,7 @@ class CharacterBot(discord.Client):
             log.info("/%s:クールダウン中なので、キャラの cooldown セリフで返します(質問者 ID: %s)",
                      persona.command_name, interaction.user.id)
             try:
-                await interaction.response.send_message(persona.messages.cooldown, ephemeral=True)
+                await interaction.response.send_message(format_speech(persona, persona.messages.cooldown), ephemeral=True)
             except discord.HTTPException:
                 log.exception("/%s のクールダウンのセリフを送れませんでした", persona.command_name)
             return
@@ -369,10 +382,11 @@ class CharacterBot(discord.Client):
         max_chars = persona.max_chars_voice if voice_mode else persona.max_chars_text
 
         history = await self.read_history(interaction.channel, guild)
-        answer_text, _ = await self.make_answer(
+        speech, _ = await self.make_answer(
             persona, asker_name, question, history, max_chars=max_chars, voice=voice_mode
         )
-        credit, notice = await self.speak_if_in_voice(guild, persona, answer_text, voice_mode)
+        credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
+        answer_text = format_speech(persona, speech)
         if await self.send_answer(interaction, persona, asker_name, question, answer_text, credit, notice):
             log.info("/%s の返事を送りました(質問者 ID: %s)", persona.command_name, interaction.user.id)
 
@@ -388,7 +402,7 @@ class CharacterBot(discord.Client):
             # 待ってもらうセリフも、その回の 1 人目のキャラに言わせる(キャラの言葉はコードに書かないため)
             log.info("/askall:クールダウン中なので、キャラの cooldown セリフで返します(質問者 ID: %s)", interaction.user.id)
             try:
-                await interaction.response.send_message(order[0].messages.cooldown, ephemeral=True)
+                await interaction.response.send_message(format_speech(order[0], order[0].messages.cooldown), ephemeral=True)
             except discord.HTTPException:
                 log.exception("/askall のクールダウンのセリフを送れませんでした")
             return
@@ -409,19 +423,20 @@ class CharacterBot(discord.Client):
         for index, persona in enumerate(order):
             first = index == 0
             max_chars = persona.max_chars_voice if voice_mode else persona.max_chars_text
-            answer_text, ok = await self.make_answer(
+            speech, ok = await self.make_answer(
                 persona, asker_name, question, history,
                 max_chars=max_chars, voice=voice_mode, others=list(others),
             )
-            credit, notice = await self.speak_if_in_voice(guild, persona, answer_text, voice_mode)
+            credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
             # 質問の引用は 1 人目の回答にだけ載せる(履歴を読むとき、同じ質問が何度も出てこないように)
             await self.send_answer(
-                interaction, persona, asker_name, question if first else None, answer_text,
+                interaction, persona, asker_name, question if first else None, format_speech(persona, speech),
                 credit, notice, remove_thinking=first,
             )
             if ok:
-                # 回答を得られなかったときのセリフは、ほかのキャラには渡さない(質問への回答ではないため)
-                others.append(HistoryLine(persona.display_name, answer_text))
+                # 回答を得られなかったときのセリフは、ほかのキャラには渡さない(質問への回答ではないため)。
+                # 感情名は付けずに渡す
+                others.append(HistoryLine(persona.display_name, speech_text(speech)))
         log.info("/askall の返事を送りました(質問者 ID: %s)", interaction.user.id)
 
     async def answer_talk(self, interaction: discord.Interaction, topic: str, turns: int) -> None:
@@ -442,7 +457,7 @@ class CharacterBot(discord.Client):
         if not self.cooldown.try_start(interaction.user.id):
             log.info("/talk:クールダウン中なので、キャラの cooldown セリフで返します(使った人の ID: %s)", interaction.user.id)
             try:
-                await interaction.response.send_message(order[0].messages.cooldown, ephemeral=True)
+                await interaction.response.send_message(format_speech(order[0], order[0].messages.cooldown), ephemeral=True)
             except discord.HTTPException:
                 log.exception("/talk のクールダウンのセリフを送れませんでした")
             return
@@ -466,42 +481,43 @@ class CharacterBot(discord.Client):
             max_chars = self.settings.talk.max_chars_per_turn
             if voice_mode:
                 max_chars = min(max_chars, persona.max_chars_voice)
-            line, ok = await self._ask_or_line(
+            speech, ok = await self._ask_or_line(
                 persona,
                 self.gemini.talk(
                     persona, requester, topic, partners,
                     max_chars=max_chars, turn_index=index, total_turns=turns,
                     history=history, transcript=list(transcript), voice=voice_mode,
+                    call_names=self.call_names_for(persona),
                 ),
             )
-            credit, notice = await self.speak_if_in_voice(guild, persona, line, voice_mode)
+            credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
             first = index == 0
             # お題は 1 発言目にだけ、質問と同じ形の引用で載せる(履歴を読むとき、お題として読めるように)
             await self.send_answer(
-                interaction, persona, requester, f"お題:{topic}" if first else None, line,
+                interaction, persona, requester, f"お題:{topic}" if first else None, format_speech(persona, speech),
                 credit, notice, remove_thinking=first,
             )
             if not ok:
                 log.info("/talk:%s の発言を得られなかったので、会話をここで終えます(%d / %d 発言)",
                          persona.display_name, index + 1, turns)
                 break
-            transcript.append(HistoryLine(persona.display_name, line))
+            transcript.append(HistoryLine(persona.display_name, speech_text(speech)))
         log.info("/talk の会話を送りました(使った人の ID: %s)", interaction.user.id)
 
     async def speak_if_in_voice(
-        self, guild: discord.Guild | None, persona: Persona, text: str, voice_mode: bool
+        self, guild: discord.Guild | None, persona: Persona, speech: Speech, voice_mode: bool
     ) -> tuple[str | None, str | None]:
         """
-        音声モードなら読み上げる。戻り値:(クレジット, 読み上げできなかったときのセリフ)。
-        読み上げるのはキャラの回答だけ(Embed の本文ではなく、回答の文字列をそのまま使う。質問の引用は読まない)。
+        音声モードなら読み上げる。戻り値:(クレジット, 読み上げできなかったときのセリフ(表示用の文章))。
+        読み上げるのはキャラの回答だけ(Embed の本文ではなく、文の並びをそのまま使う。質問の引用と感情名は読まない)。
         """
         if not voice_mode:
             return None, None
-        spoken = await self.speak(guild, persona, text)
+        spoken = await self.speak_speech(guild, persona, speech)
         if spoken is True:
             return persona.voice.credit_name, None
         if spoken is False:
-            return None, persona.messages.tts_unavailable
+            return None, format_speech(persona, persona.messages.tts_unavailable)
         return None, None
 
     async def send_answer(
@@ -563,6 +579,11 @@ class CharacterBot(discord.Client):
             log.exception("履歴を読む途中で想定外のエラーが起きたため、履歴なしで答えます")
             return []
 
+    def call_names_for(self, persona: Persona) -> dict[str, str]:
+        """そのキャラから見た、ほかのキャラの呼び方(表示名 → 呼び方)。persona.toml の [call_names] から作る。"""
+        by_id = {p.id: p for p in self.personas}
+        return {by_id[i].display_name: name for i, name in persona.call_names.items() if i in by_id and i != persona.id}
+
     async def make_answer(
         self,
         persona: Persona,
@@ -572,18 +593,18 @@ class CharacterBot(discord.Client):
         max_chars: int,
         voice: bool = False,
         others: list[HistoryLine] | None = None,
-    ) -> tuple[str, bool]:
+    ) -> tuple[Speech, bool]:
         """
         Gemini に回答を作らせる。失敗したときは、キャラのセリフを返す。
         (利用制限・混雑なら rate_limited、それ以外は error)
         戻り値:(回答またはセリフ, Gemini の回答を得られたか)
         """
-        kwargs = {"max_chars": max_chars, "history": history, "voice": voice}
+        kwargs = {"max_chars": max_chars, "history": history, "voice": voice, "call_names": self.call_names_for(persona)}
         if others:
             kwargs["others"] = others
         return await self._ask_or_line(persona, self.gemini.ask(persona, asker_name, question, **kwargs))
 
-    async def _ask_or_line(self, persona: Persona, request: Awaitable[str]) -> tuple[str, bool]:
+    async def _ask_or_line(self, persona: Persona, request: Awaitable[Speech]) -> tuple[Speech, bool]:
         """
         Gemini への問い合わせ(request)を待ち、回答を返す。失敗したときは、キャラのセリフを返す。
         (利用制限・混雑なら rate_limited、それ以外は error)
@@ -601,7 +622,10 @@ class CharacterBot(discord.Client):
             # 想定外のエラーでもボットは落とさず、キャラのセリフで返す
             log.exception("%s の回答を作る途中で想定外のエラーが起きました", persona.display_name)
             return persona.messages.error, False
-        log.info("%s:Gemini の回答を受け取りました(%d 文字)", persona.display_name, len(answer))
+        log.info(
+            "%s:Gemini の回答を受け取りました(%d 文、%d 文字。感情:%s)",
+            persona.display_name, len(answer), len(speech_text(answer)), ", ".join(s.emotion for s in answer),
+        )
         return answer, True
 
     # --- 会話の区切り ---
@@ -622,26 +646,29 @@ class CharacterBot(discord.Client):
 
     # --- 読み上げ ---
 
-    async def speak(
-        self, guild: discord.Guild, persona: Persona, text: str, emotion_id: str | None = None
-    ) -> bool | None:
+    async def speak_speech(self, guild: discord.Guild, persona: Persona, speech: Speech) -> bool | None:
         """
-        キャラの声で音声を作り、読み上げの列に並べる。
-        emotion_id は感情の ID(persona.toml の [emotions.○○])。省略・知らない感情なら「normal」の声。
+        キャラの発言を、文ごとにその感情の声で読み上げの列に並べる。
+        1 つの発言の音声は全部作ってから、まとめて並べる(ほかの回答の音声が途中に割り込まないように)。
         戻り値:True = 並べた / False = VOICEVOX が使えなかった / None = 読み上げる文字がなかった
         """
-        speech = clean_for_speech(text)
-        if not speech:
+        audios: list[bytes] = []
+        for sentence in speech:
+            text = apply_readings(clean_for_speech(sentence.text), self.readings)
+            if not text:
+                continue
+            emotion = persona.emotion(sentence.emotion)
+            try:
+                audios.append(
+                    await self.tts.synthesize(text, persona.speaker_id_for(emotion), adjustment=emotion.adjustment)
+                )
+            except TTSUnavailable:
+                return False
+        if not audios:
             log.info("/%s:読み上げる文字がないので、読み上げを飛ばします", persona.command_name)
             return None
-        emotion = persona.emotion(emotion_id)
-        try:
-            audio = await self.tts.synthesize(
-                speech, persona.speaker_id_for(emotion), adjustment=emotion.adjustment
-            )
-        except TTSUnavailable:
-            return False
-        self.voice_queue.enqueue(guild, audio)
+        for audio in audios:
+            self.voice_queue.enqueue(guild, audio)
         return True
 
     async def join_voice(self, interaction: discord.Interaction) -> None:

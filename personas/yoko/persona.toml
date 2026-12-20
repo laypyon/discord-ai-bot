@@ -67,16 +67,40 @@ system_prompt = """
 """
 
 [messages]
-rate_limited = "むぅ、ちと話し疲れたわい。しばし休ませてくれ。後でまた聞いてやろう。"
-error = "む？ なにやら調子が狂ったようじゃ。すまぬが、もう一度申してみよ。"
-tts_unavailable = "むぅ、今は声が出ぬようじゃ。すまぬが文字で読んでおくれ。"
-cooldown = "これこれ、そう急かすでない。少し待っておれ。"
+# 文ごとに感情を付けています(1 文ずつ表示し、その感情の声で読み上げます)
+rate_limited = [
+  { emotion = "exasperation", text = "むぅ、ちと話し疲れたわい。" },
+  { emotion = "relief", text = "しばし休ませてくれ。" },
+  { emotion = "normal", text = "後でまた聞いてやろう。" },
+]
+error = [
+  { emotion = "surprise", text = "む？" },
+  { emotion = "confusion", text = "なにやら調子が狂ったようじゃ。" },
+  { emotion = "normal", text = "すまぬが、もう一度申してみよ。" },
+]
+tts_unavailable = [
+  { emotion = "confusion", text = "むぅ、今は声が出ぬようじゃ。" },
+  { emotion = "normal", text = "すまぬが文字で読んでおくれ。" },
+]
+cooldown = [
+  { emotion = "exasperation", text = "これこれ、そう急かすでない。" },
+  { emotion = "normal", text = "少し待っておれ。" },
+]
 
 [voice]
 # 櫻歌ミコ(ノーマル)。2026-12-20 に VOICEVOX 0.26.2 で確認
 # クレジットは利用規約で指定された書き方。規約:https://voicevox35miko.studio.site/rule
 voicevox_speaker_id = 43   # ノーマル(櫻歌ミコは感情の声の種類がないので、高さや速さで表す)
 credit_name = "VOICEVOX:櫻歌ミコ"
+
+# ほかのキャラの呼び方(キャラ ID = "呼び方")。/talk や /askall で、ほかのキャラを呼ぶときに使います
+[call_names]
+hisyo = "神崎"
+
+# 読み上げのときの読み方("言葉" = "読み")。どのキャラが話すときにも使います。
+# 「怜月」は、そのままだと VOICEVOX が「れえつき」と読むため
+[readings]
+"怜月" = "れいげつ"
 
 # ------------------------------------------------------------
 # 感情ごとの声。[emotions.<感情 ID>] を 1 つずつ書きます(項目の説明は personas/_template/persona.toml)。

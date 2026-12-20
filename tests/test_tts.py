@@ -15,7 +15,7 @@ import pytest
 from aiohttp import web
 
 from app.config import VoicevoxSettings
-from app.tts import TTSUnavailable, VoiceAdjustment, VoicevoxClient, apply_adjustment, clean_for_speech
+from app.tts import TTSUnavailable, VoiceAdjustment, VoicevoxClient, apply_adjustment, apply_readings, clean_for_speech
 from app.voice_queue import VoiceQueue
 
 # ------------------------------------------------------------
@@ -330,3 +330,9 @@ def test_震えは声になる音の高さだけを範囲内で揺らす():
         for p, q in zip(query["accent_phrases"], original["accent_phrases"])
         for m, b in zip(p["moras"], q["moras"])
     )
+
+
+def test_読み方を長い言葉から置き換える():
+    readings = {"怜月": "れいげつ", "月": "つき"}
+
+    assert apply_readings("怜月さん、月がきれいです。", readings) == "れいげつさん、つきがきれいです。"

@@ -20,10 +20,12 @@ from app.history import (
     UNKNOWN_BOT_LABEL,
     HistoryLine,
     fetch_history,
+    format_emotion_line,
     format_history,
     format_question_quote,
     message_to_lines,
     parse_answer_body,
+    strip_emotion_labels,
 )
 from app.persona import load_personas
 
@@ -382,3 +384,34 @@ def test_ボット以外が同じタイトルで送っても区切りにしな�
     )
 
     assert HistoryLine("佐藤", "古い話題") in fetch(channel)
+
+
+# ------------------------------------------------------------
+# 文の先頭の感情名
+# ------------------------------------------------------------
+
+
+def test_感情名を付けて取り除くと元に戻る():
+    text = "\n".join([format_emotion_line("普通", "高さは3776mです。"), format_emotion_line("喜び", "登りたいですね。")])
+
+    assert text == "（普通）高さは3776mです。\n（喜び）登りたいですね。"
+    assert strip_emotion_labels(text) == "高さは3776mです。\n登りたいですね。"
+
+
+def test_取り除くのは行の先頭の感情名だけ():
+    assert strip_emotion_labels("（普通）（笑）は残る。本文の（喜び）も残る。") == "（笑）は残る。本文の（喜び）も残る。"
+
+
+def test_キャラの回答の感情名はGeminiに渡さない():
+    answer = format_emotion_line("普通", "持っていくべきです。") + "\n" + format_emotion_line("真剣", "雨が強いので。")
+    m = webhook_answer("テストbob", "山田", "傘はいる？", answer)
+
+    lines = message_to_lines(m, BOT_ID, PERSONA_NAMES, 300, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [HistoryLine("山田", "傘はいる？"), HistoryLine("テストbob", "持っていくべきです。\n雨が強いので。")]
+
+
+def test_人の発言の括弧はそのまま():
+    lines = message_to_lines(message(name="佐藤", content="（笑）おはよう"), BOT_ID, PERSONA_NAMES, 300)
+
+    assert lines == [HistoryLine("佐藤", "（笑）おはよう")]
