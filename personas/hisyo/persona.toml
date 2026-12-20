@@ -10,7 +10,7 @@ second_person = "あなた様"
 max_chars_text = 300
 max_chars_voice = 120
 embed_color = "#8C929A"  # シルバーグレー
-avatar = "hisyo.png"  # アイコン画像を用意したら、この行の先頭の # を消す
+avatar = "hisyo.png"
 
 system_prompt = """
 あなたは「神崎 玲(かんざき れい)」です。質問者と同い年の秘書として、質問者を支えています。
