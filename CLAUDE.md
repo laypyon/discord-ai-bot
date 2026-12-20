@@ -390,5 +390,5 @@ discord-ai-bot/
 - 次にやること:決まっていない(新しい依頼を待つ)。
 - 今後気にかけること:
   - `davey==0.1.7` の固定:discord.py の新しい版で音声の暗号化の不具合が直ったら、固定を外せるか確かめる(決定 #56)。
-  - Gemini の無料枠:`gemini-3.8-flash` は 1 日 20 回。予備は `gemini-3.6-flash` → `gemini-helium` → `gemini-3.5-flash-lite` の順(決定 #75)。モデルを足すときは、先に無料枠と `thinking_level = "low"` への対応を公式で確認する。
+  - Gemini のモデル:本命は `gemini-helium`、予備は `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` の順(決定 #96)。Helium の 1 日の無料枠の回数は公式に載っていないので、利用制限(429)がよく出るようならログを見て順番を見直す。`gemini-3.8-flash` は 1 日 20 回。モデルを足すときは、先に無料枠と `thinking_level = "low"` への対応を公式で確認する。
   - Python 3.13 以降に上げるときは `audioop-lts` が必要になる。

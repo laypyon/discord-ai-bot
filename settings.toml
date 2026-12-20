@@ -14,17 +14,18 @@ max_messages = 5
 max_chars_per_message = 300
 
 [gemini]
-# 使うモデル名。2026-12-20 時点で無料枠が使える推奨モデル。
-# 最新のモデル名は https://aistudio.google.com/docs/models で確認できます(2026-12-20 に再確認:安定版・無料枠あり)。
-model = "gemini-3.8-flash"
+# 使うモデル名(本命)。最新のモデル名は https://aistudio.google.com/docs/models で確認できます。
+# 2026-12-20 に gemini-3.8-flash から変更:混雑時も 2〜7 秒で答えていて、いちばん速く安定していたため。
+# 無料枠あり・thinking_level = "low" に対応(2026-12-20 に公式で確認)。1 日の回数の上限は公式ページに載っていない。
+model = "gemini-helium"
 # 予備のモデル。上の model で回答を得られないとき(返事が来ない、利用制限、混雑など)、書いた順に自動でやり直します。
 # (API キーの誤りなど、どのモデルでも同じ結果になる失敗ではやり直しません)
 # モデルごとに利用制限の枠が別なので、予備があると「上限が近い」「混雑」のどちらにも強くなります。
 # 予備を使わないときは [] にします。
 # 今の 3 つは 2026-12-20 に公式で確認:どれも安定版・無料枠あり・thinking_level = "low" に対応。
-# 性能の高い順(3.6 Flash → Helium)に試し、軽量版の 3.5 Flash-Lite を最後にしています。
+# 元の本命の 3.8 Flash を先に、軽量版の 3.5 Flash-Lite を最後にしています。
 # ※ 下の thinking_level は予備のモデルにも使うので、そのモデルが受け付ける値にしてください。
-fallback_models = ["gemini-3.6-flash", "gemini-helium", "gemini-3.5-flash-lite"]
+fallback_models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 # 考える深さ(low / medium / high)。low のほうが速く返事が来ます。gemini-3.8-flash は minimal に非対応。
 thinking_level = "low"
 # 返事を待つ最大秒数(モデル 1 つあたり。予備のモデルでやり直すと、そのぶん合計の待ち時間が延びます)

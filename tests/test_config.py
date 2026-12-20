@@ -174,7 +174,7 @@ def test_予備のモデルを読める():
 
 
 def test_予備のモデルは空のリストでもよい(tmp_path: Path):
-    path = _write_settings(tmp_path, 'fallback_models = ["gemini-3.6-flash", "gemini-helium", "gemini-3.5-flash-lite"]', "fallback_models = []")
+    path = _write_settings(tmp_path, 'fallback_models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]', "fallback_models = []")
 
     settings = load_settings(path)
 
@@ -182,7 +182,7 @@ def test_予備のモデルは空のリストでもよい(tmp_path: Path):
 
 
 def test_予備のモデルの書き方の誤りはエラー(tmp_path: Path):
-    path = _write_settings(tmp_path, 'fallback_models = ["gemini-3.6-flash", "gemini-helium", "gemini-3.5-flash-lite"]', 'fallback_models = "gemini-3.6-flash"')
+    path = _write_settings(tmp_path, 'fallback_models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]', 'fallback_models = "gemini-3.6-flash"')
 
     with pytest.raises(ConfigError) as excinfo:
         load_settings(path)
