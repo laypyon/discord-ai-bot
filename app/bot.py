@@ -399,6 +399,7 @@ class CharacterBot(discord.Client):
         - 順番は毎回ランダム(決まった順番にしないため)。
         - 2 人目からは、同じ質問に先に答えたキャラの回答を読んで答える。
         - Gemini への問い合わせはキャラの人数分になるが、クールダウンは 1 回の質問として数える。
+        - 次のキャラの回答作りは、前のキャラの回答が届いたらすぐ始め、前のキャラの読み上げの準備・送信と同時に進める。
         """
         order = self.rng.sample(self.personas, len(self.personas))
         if not self.cooldown.try_start(interaction.user.id):
@@ -423,23 +424,40 @@ class CharacterBot(discord.Client):
         log.info("/askall:%s の順で答えます", " → ".join(p.display_name for p in order))
 
         others: list[HistoryLine] = []  # 先に答えたキャラの回答(先に答えた順)
-        for index, persona in enumerate(order):
-            first = index == 0
+
+        def request(persona: Persona) -> "asyncio.Task[tuple[Speech, bool]]":
+            """そのキャラの回答作りを始める(終わるのを待たずに、裏で進める)。"""
             max_chars = persona.max_chars_voice if voice_mode else persona.max_chars_text
-            speech, ok = await self.make_answer(
-                persona, asker_name, question, history,
-                max_chars=max_chars, voice=voice_mode, others=list(others),
+            return asyncio.create_task(
+                self.make_answer(
+                    persona, asker_name, question, history,
+                    max_chars=max_chars, voice=voice_mode, others=list(others),
+                )
             )
-            credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
-            # 質問の引用は 1 人目の回答にだけ載せる(履歴を読むとき、同じ質問が何度も出てこないように)
-            await self.send_speech(
-                interaction, persona, asker_name, question if first else None, speech,
-                credit, notice, remove_thinking=first,
-            )
-            if ok:
-                # 回答を得られなかったときのセリフは、ほかのキャラには渡さない(質問への回答ではないため)。
-                # 感情名は付けずに渡す
-                others.append(HistoryLine(persona.display_name, speech_text(speech)))
+
+        pending = request(order[0])
+        try:
+            for index, persona in enumerate(order):
+                first = index == 0
+                speech, ok = await pending
+                if ok:
+                    # 回答を得られなかったときのセリフは、ほかのキャラには渡さない(質問への回答ではないため)。
+                    # 感情名は付けずに渡す
+                    others.append(HistoryLine(persona.display_name, speech_text(speech)))
+                # 次のキャラの回答作りを、このキャラの読み上げの準備と送信の間に進めておく(間をあけずに続けるため)。
+                # 次のキャラは、このキャラの回答を読んで答えるので、回答が届いてから始める
+                if index + 1 < len(order):
+                    pending = request(order[index + 1])
+                credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
+                # 質問の引用は 1 人目の回答にだけ載せる(履歴を読むとき、同じ質問が何度も出てこないように)
+                await self.send_speech(
+                    interaction, persona, asker_name, question if first else None, speech,
+                    credit, notice, remove_thinking=first,
+                )
+        finally:
+            # 途中で想定外のエラーが起きても、裏で作りかけの回答を残さない(Gemini の回数をむだに使わないため)
+            if not pending.done():
+                pending.cancel()
         log.info("/askall の返事を送りました(質問者 ID: %s)", interaction.user.id)
 
     async def answer_talk(self, interaction: discord.Interaction, topic: str, turns: int) -> None:
@@ -450,6 +468,7 @@ class CharacterBot(discord.Client):
         - 途中で Gemini の回答を得られなかったら、そのキャラのセリフを送って会話を終える
           (利用制限・混雑のときは、続けても同じように失敗することが多いため)。
         - Gemini への問い合わせは発言の数だけになるが、クールダウンは 1 回として数える。
+        - 次の発言作りは、前の発言が届いたらすぐ始め、前の発言の読み上げの準備・送信と同時に進める。
         """
         if len(self.personas) < 2:
             # キャラの言葉ではない(ボットの機能の案内)ので、コードに書いてよい文言
@@ -478,33 +497,52 @@ class CharacterBot(discord.Client):
         log.info("/talk:%s の順で、%d 発言話します", " → ".join(p.display_name for p in order), turns)
 
         transcript: list[HistoryLine] = []  # このお題でのそれまでの発言(古い順)
-        for index in range(turns):
+
+        def request(index: int) -> "asyncio.Task[tuple[Speech, bool]]":
+            """index 番目の発言作りを始める(終わるのを待たずに、裏で進める)。"""
             persona = order[index % len(order)]
             partners = [p.display_name for p in order if p is not persona]
             max_chars = self.settings.talk.max_chars_per_turn
             if voice_mode:
                 max_chars = min(max_chars, persona.max_chars_voice)
-            speech, ok = await self._ask_or_line(
-                persona,
-                self.gemini.talk(
-                    persona, requester, topic, partners,
-                    max_chars=max_chars, turn_index=index, total_turns=turns,
-                    history=history, transcript=list(transcript), voice=voice_mode,
-                    call_names=self.call_names_for(persona),
-                ),
+            return asyncio.create_task(
+                self._ask_or_line(
+                    persona,
+                    self.gemini.talk(
+                        persona, requester, topic, partners,
+                        max_chars=max_chars, turn_index=index, total_turns=turns,
+                        history=history, transcript=list(transcript), voice=voice_mode,
+                        call_names=self.call_names_for(persona),
+                    ),
+                )
             )
-            credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
-            first = index == 0
-            # お題は 1 発言目にだけ、質問と同じ形の引用で載せる(履歴を読むとき、お題として読めるように)
-            await self.send_speech(
-                interaction, persona, requester, f"お題:{topic}" if first else None, speech,
-                credit, notice, remove_thinking=first,
-            )
-            if not ok:
-                log.info("/talk:%s の発言を得られなかったので、会話をここで終えます(%d / %d 発言)",
-                         persona.display_name, index + 1, turns)
-                break
-            transcript.append(HistoryLine(persona.display_name, speech_text(speech)))
+
+        pending = request(0)
+        try:
+            for index in range(turns):
+                persona = order[index % len(order)]
+                speech, ok = await pending
+                if ok:
+                    transcript.append(HistoryLine(persona.display_name, speech_text(speech)))
+                    # 次の発言作りを、この発言の読み上げの準備と送信の間に進めておく(間をあけずに会話を続けるため)。
+                    # 次の発言はこの発言を読んで作るので、この発言が届いてから始める
+                    if index + 1 < turns:
+                        pending = request(index + 1)
+                credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
+                first = index == 0
+                # お題は 1 発言目にだけ、質問と同じ形の引用で載せる(履歴を読むとき、お題として読めるように)
+                await self.send_speech(
+                    interaction, persona, requester, f"お題:{topic}" if first else None, speech,
+                    credit, notice, remove_thinking=first,
+                )
+                if not ok:
+                    log.info("/talk:%s の発言を得られなかったので、会話をここで終えます(%d / %d 発言)",
+                             persona.display_name, index + 1, turns)
+                    break
+        finally:
+            # 途中で想定外のエラーが起きても、裏で作りかけの発言を残さない(Gemini の回数をむだに使わないため)
+            if not pending.done():
+                pending.cancel()
         log.info("/talk の会話を送りました(使った人の ID: %s)", interaction.user.id)
 
     async def speak_if_in_voice(

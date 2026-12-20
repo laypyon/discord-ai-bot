@@ -465,3 +465,107 @@ def test_ほかのキャラの呼び方を共通ルールで伝える(persona):
         persona, "山田", ["テストbob"], 100, 0, 2, call_names=names
     )
     assert "呼ぶときは「" not in build_system_instruction(persona, "山田", 100)  # 決めていなければ足さない
+
+
+# ------------------------------------------------------------
+# 調子の悪いモデルを飛ばす(ModelHealth)
+# ------------------------------------------------------------
+
+
+class FakeClock:
+    """時間を手で進められる時計。"""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def health_client(outcomes: list, fallback_models=("backup-1",), busy=300, limited=3600):
+    """調子の記録に、手で進められる時計を使うクライアント。"""
+    from app.gemini_client import ModelHealth
+
+    client, generate = make_fallback_client(outcomes, fallback_models=fallback_models)
+    client.settings = dataclasses.replace(client.settings, busy_skip_seconds=busy, rate_limited_skip_seconds=limited)
+    clock = FakeClock()
+    client.health = ModelHealth(client.settings, clock=clock)
+    return client, generate, clock
+
+
+QUOTA_WITH_DELAY = errors.ClientError(
+    429,
+    {"error": {"code": 429, "message": "Resource exhausted",
+               "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"}]}},
+)
+
+
+def test_Googleが示した待ち時間を読める():
+    from app.gemini_client import retry_delay_seconds
+
+    assert retry_delay_seconds(QUOTA_WITH_DELAY) == 37.0
+    assert retry_delay_seconds(LIMITED) is None
+
+
+@pytest.mark.parametrize("failure", [BUSY, SLOW], ids=["混雑", "返事が来ない"])
+def test_混雑したモデルはしばらく問い合わせずに飛ばす(persona, failure):
+    client, generate, clock = health_client([failure, answer_response("1"), answer_response("2"), answer_response("3")])
+
+    assert ask(client, persona) == "1"
+    assert ask(client, persona) == "2"  # 本命は飛ばして、すぐ予備に聞く
+    clock.now += 301  # 飛ばす時間が過ぎたら
+    assert ask(client, persona) == "3"  # また本命に聞く
+
+    assert called_models(generate) == ["main-model", "backup-1", "backup-1", "main-model"]
+
+
+def test_利用制限はGoogleが示した待ち時間だけ飛ばす(persona):
+    client, generate, clock = health_client([QUOTA_WITH_DELAY, answer_response("1"), answer_response("2"), answer_response("3")])
+
+    ask(client, persona)
+    clock.now += 30
+    ask(client, persona)  # 37 秒たつまでは飛ばす
+    clock.now += 10
+    ask(client, persona)
+
+    assert called_models(generate) == ["main-model", "backup-1", "backup-1", "main-model"]
+
+
+def test_その他の失敗では飛ばさない(persona):
+    client, generate, _ = health_client([SERVER_ERROR, answer_response("1"), answer_response("2")])
+
+    ask(client, persona)
+    ask(client, persona)
+
+    assert called_models(generate) == ["main-model", "backup-1", "main-model"]
+
+
+def test_全部のモデルが利用制限中なら問い合わせずに利用制限のエラー(persona):
+    client, generate, _ = health_client([LIMITED, LIMITED])
+
+    with pytest.raises(GeminiRateLimited):
+        ask(client, persona)
+    with pytest.raises(GeminiRateLimited):
+        ask(client, persona)  # 2 回目は問い合わせない
+
+    assert called_models(generate) == ["main-model", "backup-1"]
+
+
+def test_全部のモデルが混雑で飛ばされていたら順に試す(persona):
+    client, generate, _ = health_client([BUSY, BUSY, BUSY, answer_response("回復")])
+
+    with pytest.raises(GeminiRateLimited):
+        ask(client, persona)
+    assert ask(client, persona) == "回復"  # 飛ばしていても、全部だめなら試す
+
+    assert called_models(generate) == ["main-model", "backup-1", "main-model", "backup-1"]
+
+
+def test_利用制限で飛ばしたモデルがあれば最後はrate_limitedになる(persona):
+    client, generate, _ = health_client([LIMITED, answer_response("1"), SERVER_ERROR])
+
+    ask(client, persona)
+    with pytest.raises(GeminiRateLimited):  # 予備が 500 でも、本命が利用制限中なので rate_limited
+        ask(client, persona)
+
+    assert called_models(generate) == ["main-model", "backup-1", "backup-1"]

@@ -5,6 +5,8 @@ Gemini とのやり取り。
 - /talk(キャラ同士の会話)では、質問への回答ではなく「会話の自分の番の発言」をさせるので、別の共通ルールを使う。
 - Gemini に質問を送り、回答を「文と感情の組」の並び(Speech)で受け取る。
   JSON の形(スキーマ)を指定して返してもらい、感情はキャラの [emotions.○○] の中から選ばせる。
+- 調子の悪かったモデル(混雑・返事が来ない・利用制限)は覚えておき、しばらく問い合わせずに次のモデルへ進む
+  (ModelHealth。毎回 30 秒待ってから予備に切り替えるのを避け、早く答えるため)。
 - 失敗したときは、種類に応じて GeminiRateLimited(利用制限・混雑)か GeminiError(その他)を出す。
   キャラのセリフに置き換えるのは bot.py の役目(ここではキャラの言葉を扱わない)。
 
@@ -17,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -42,6 +46,22 @@ class GeminiRateLimited(GeminiError):
     """
 
 
+class GeminiQuotaExceeded(GeminiRateLimited):
+    """利用制限(429)。retry_delay は Google が示した待ち秒数(示さなければ None)。"""
+
+    def __init__(self, message: str, retry_delay: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_delay = retry_delay
+
+
+class GeminiBusy(GeminiRateLimited):
+    """混雑(503)。"""
+
+
+class GeminiTimeout(GeminiError):
+    """決めた秒数のうちに返事が来なかった(混雑していることが多い)。"""
+
+
 class GeminiRequestError(GeminiError):
     """
     API キーの誤りや、リクエストそのものの誤り(400・401・403)。
@@ -56,6 +76,88 @@ RETRY_LATER_CODES = (429, 503)
 REQUEST_ERROR_CODES = (400, 401, 403)
 
 T = TypeVar("T")
+
+
+# ------------------------------------------------------------
+# モデルの調子を覚えておく係
+# ------------------------------------------------------------
+
+
+def retry_delay_seconds(error: errors.APIError) -> float | None:
+    """
+    利用制限(429)のエラーに Google が書いてくる「何秒待てばよいか」(RetryInfo の retryDelay、例:"37s")を読む。
+    書いていなければ None。
+    """
+    details = error.details.get("error", {}).get("details", []) if isinstance(error.details, dict) else []
+    for detail in details:
+        if isinstance(detail, dict) and str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+            match = re.fullmatch(r"([0-9.]+)s", str(detail.get("retryDelay", "")))
+            if match:
+                return float(match.group(1))
+    return None
+
+
+class ModelHealth:
+    """
+    モデルごとに「いつまで問い合わせずに飛ばすか」を覚えておく。
+    - 混雑(503)・返事が来なかった:busy_skip_seconds の間飛ばす
+    - 利用制限(429):Google が示した待ち時間(なければ rate_limited_skip_seconds)の間飛ばす
+    時間がたてば、また問い合わせる(調子が戻っているかもしれないため)。
+    """
+
+    def __init__(self, settings: GeminiSettings, clock: Callable[[], float] = time.monotonic) -> None:
+        """clock はテストで時間を進めるためのもの。普段は指定しない。"""
+        self.settings = settings
+        self._clock = clock
+        self._until: dict[str, tuple[float, bool]] = {}  # モデル名 → (飛ばす期限, 利用制限か)
+
+    def mark_busy(self, model: str) -> None:
+        self._skip(model, self.settings.busy_skip_seconds, rate_limited=False)
+
+    def mark_rate_limited(self, model: str, delay: float | None = None) -> None:
+        self._skip(model, delay if delay is not None else self.settings.rate_limited_skip_seconds, rate_limited=True)
+
+    def mark_ok(self, model: str) -> None:
+        self._until.pop(model, None)
+
+    def _skip(self, model: str, seconds: float, rate_limited: bool) -> None:
+        if seconds <= 0:
+            return
+        self._until[model] = (self._clock() + seconds, rate_limited)
+        log.info("%s は%sのため、%d 秒ほど問い合わせずに飛ばします", model, "利用制限" if rate_limited else "混雑", seconds)
+
+    def skipping(self, model: str) -> tuple[bool, bool]:
+        """(今は飛ばすか, 飛ばしている理由が利用制限か)"""
+        entry = self._until.get(model)
+        if entry is None:
+            return False, False
+        until, rate_limited = entry
+        if self._clock() >= until:
+            del self._until[model]
+            return False, False
+        return True, rate_limited
+
+    def plan(self, models: tuple[str, ...]) -> tuple[list[str], bool]:
+        """
+        今回問い合わせるモデルの順番を決める。戻り値:(順番, 利用制限で飛ばしたモデルがあるか)
+        - 飛ばしているモデルは外す。
+        - 全部を飛ばすことになったら、混雑で飛ばしていたモデルだけ、念のため順に試す
+          (混雑はすぐ直ることもあるため)。利用制限のモデルには問い合わせない(回数をむだに使わないため)。
+        """
+        usable, busy, limited = [], [], False
+        for model in models:
+            skip, rate_limited = self.skipping(model)
+            if not skip:
+                usable.append(model)
+            elif rate_limited:
+                limited = True
+            else:
+                busy.append(model)
+        if usable:
+            return usable, limited
+        if busy:
+            log.info("どのモデルも調子が悪いため、混雑で飛ばしていたモデルを試します")
+        return busy, limited
 
 
 class InvalidResponse(ValueError):
@@ -330,6 +432,7 @@ class GeminiClient:
         client はテストで偽物を差し込むためのもの。普段は指定しない。
         """
         self.settings = settings
+        self.health = ModelHealth(settings)
         # 公式 SDK(google-genai)のクライアント。非同期版(.aio)を使うので、待っている間もボットは止まらない
         self._client = client if client is not None else genai.Client(api_key=api_key)
 
@@ -354,14 +457,30 @@ class GeminiClient:
         - それ以外は最後の GeminiError(キャラの error セリフになる)
         (API キーなどの秘密はエラー文に入れない)
         """
-        models = self.settings.models_in_order
+        models, skipped_rate_limited = self.health.plan(self.settings.models_in_order)
         errors_seen: list[GeminiError] = []
+        if skipped_rate_limited:
+            # 利用制限で飛ばしたモデルがあることも、最後のセリフ選び(rate_limited か error か)に使う
+            errors_seen.append(GeminiRateLimited("利用制限で飛ばしたモデルがある"))
+        if not models:
+            log.warning("どのモデルも利用制限中のため、問い合わせずに返します")
+            raise GeminiRateLimited("すべてのモデルが利用制限中")
         for i, model in enumerate(models):
             try:
                 text = await self._generate_once(model, system_instruction, contents, schema)
                 result = parse(text) if parse is not None else text
             except GeminiRequestError:
                 raise
+            except (GeminiRateLimited, GeminiTimeout) as e:
+                # 利用制限(429)と、混雑(503)・返事が来ない を見分けて覚える
+                if isinstance(e, GeminiQuotaExceeded):
+                    self.health.mark_rate_limited(model, e.retry_delay)
+                else:
+                    self.health.mark_busy(model)
+                errors_seen.append(e)
+                if i + 1 < len(models):
+                    log.info("%s で回答を得られなかったため、%s でやり直します", model, models[i + 1])
+                continue
             except InvalidResponse as e:
                 log.warning("%s の回答が指定した形になっていませんでした(%s)", model, e)
                 errors_seen.append(GeminiError("形の違う回答"))
@@ -373,12 +492,13 @@ class GeminiClient:
                 if i + 1 < len(models):
                     log.info("%s で回答を得られなかったため、%s でやり直します", model, models[i + 1])
                 continue
-            if i > 0:
+            self.health.mark_ok(model)
+            if model != self.settings.model:
                 log.info("予備のモデル %s で回答を得ました", model)
             return result
 
         # すべてのモデルで回答を得られなかった
-        log.warning("すべてのモデル(%s)で回答を得られませんでした", ", ".join(models))
+        log.warning("問い合わせたすべてのモデル(%s)で回答を得られませんでした", ", ".join(models))
         if any(isinstance(e, GeminiRateLimited) for e in errors_seen):
             raise GeminiRateLimited("すべてのモデルが利用制限または混雑")
         raise errors_seen[-1]
@@ -405,12 +525,14 @@ class GeminiClient:
             )
         except TimeoutError as e:
             log.warning("%s の返事が %s 秒以内に来ませんでした", model, self.settings.timeout_seconds)
-            raise GeminiError("タイムアウト") from e
+            raise GeminiTimeout("タイムアウト") from e
         except errors.APIError as e:
             if e.code in RETRY_LATER_CODES:
                 reason = "利用制限" if e.code == 429 else "混雑"
                 log.warning("%s が%sで使えませんでした(コード %s):%s", model, reason, e.code, e.message)
-                raise GeminiRateLimited(e.message) from e
+                if e.code == 429:
+                    raise GeminiQuotaExceeded(e.message, retry_delay_seconds(e)) from e
+                raise GeminiBusy(e.message) from e
             log.warning("%s がエラーを返しました(コード %s):%s", model, e.code, e.message)
             if e.code in REQUEST_ERROR_CODES:
                 raise GeminiRequestError(f"API エラー {e.code}") from e

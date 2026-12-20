@@ -1058,3 +1058,77 @@ def test_読み上げではどのキャラの読み方も使う(named_personas):
     asyncio.run(bot.speak_speech(MagicMock(), alice, (Sentence("亜利寿です。"),)))
 
     assert tts.calls == [("ありすです。", 1)]  # bob の persona.toml に書いた読み方を、alice が話すときも使う
+
+
+# ------------------------------------------------------------
+# 次のキャラの回答作りを、前のキャラの送信と重ねて進める
+# ------------------------------------------------------------
+
+
+class CountingSender(FakeSender):
+    """送るたびに、その時点で Gemini に何回問い合わせていたかを記録する。"""
+
+    def __init__(self, gemini) -> None:
+        super().__init__(ok=True)
+        self.gemini = gemini
+        self.calls_at_send: list[int] = []
+
+    async def send(self, channel, guild, persona, embed):
+        await asyncio.sleep(0)  # 送っている間に、ほかの処理(次の回答作り)に順番を譲る
+        self.calls_at_send.append(len(self.gemini.calls))
+        return await super().send(channel, guild, persona, embed)
+
+
+def test_askallは前のキャラを送っている間に次のキャラの回答を作り始める(personas):
+    gemini = ScriptedGemini(["bobの回答", "aliceの回答"])
+    sender = CountingSender(gemini)
+    bot = askall_bot(personas, gemini, sender)
+
+    asyncio.run(bot.answer_all(fake_interaction(), "質問"))
+
+    # bob(1 人目)の回答を送っている時点で、alice(2 人目)への問い合わせはもう始まっている
+    assert sender.calls_at_send[0] == 2
+    assert gemini.calls[1]["others"] == [HistoryLine("テストbob", "bobの回答")]  # 前のキャラの回答は読んでいる
+
+
+def test_talkは前の発言を送っている間に次の発言を作り始める(personas):
+    gemini = ScriptedGemini(["b1", "a1", "b2"])
+    sender = CountingSender(gemini)
+    bot = askall_bot(personas, gemini, sender)
+
+    asyncio.run(bot.answer_talk(fake_interaction(), "お題", 3))
+
+    assert sender.calls_at_send == [2, 3, 3]  # 1・2 発言目を送る時点で、次の発言の問い合わせが始まっている
+    assert gemini.calls[2]["transcript"] == [HistoryLine("テストbob", "b1"), HistoryLine("テストalice", "a1")]
+
+
+def test_送信中に想定外のエラーが起きたら作りかけの回答を止める(personas):
+    class BrokenSender(FakeSender):
+        async def send(self, channel, guild, persona, embed):
+            await asyncio.sleep(0)  # 次の発言作りが始まるのを待ってから
+            raise RuntimeError("想定外")
+
+    class WaitingGemini(ScriptedGemini):
+        """2 回目の問い合わせは返事を待ち続ける。止められたら記録する。"""
+
+        stopped = False
+
+        async def talk(self, persona, *args, **kwargs):
+            if self.calls:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    WaitingGemini.stopped = True
+                    raise
+            return await super().talk(persona, *args, **kwargs)
+
+    bot = askall_bot(personas, WaitingGemini(["b1"]), BrokenSender())
+
+    async def run():
+        with pytest.raises(RuntimeError):
+            await bot.answer_talk(fake_interaction(), "お題", 2)
+        await asyncio.sleep(0)  # 止める知らせが届くのを待つ
+        # asyncio.run は終わるときに残ったタスクを止めるので、その前(ここ)で確かめる
+        return WaitingGemini.stopped
+
+    assert asyncio.run(run())  # 裏で作りかけだった次の発言は、ボットが止めている

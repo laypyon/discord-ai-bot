@@ -145,6 +145,9 @@ class GeminiSettings:
     timeout_seconds: float
     # 予備のモデル(model が利用制限・混雑で使えないとき、この順にやり直す)
     fallback_models: tuple[str, ...] = ()
+    # 調子の悪かったモデルを、問い合わせずに飛ばす秒数(0 なら飛ばさない)
+    busy_skip_seconds: float = 0  # 混雑(503)・返事が来なかったとき
+    rate_limited_skip_seconds: float = 0  # 利用制限(429)で、Google が待ち時間を示さなかったとき
 
     @property
     def models_in_order(self) -> tuple[str, ...]:
@@ -356,6 +359,8 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
                 thinking_level = None
         values["thinking_level"] = thinking_level
         values["gemini_timeout"] = r.number(gemini, "gemini", "timeout_seconds", minimum=0, allow_equal=False)
+        values["busy_skip"] = r.number(gemini, "gemini", "busy_skip_seconds", minimum=0, allow_equal=True)
+        values["rate_limited_skip"] = r.number(gemini, "gemini", "rate_limited_skip_seconds", minimum=0, allow_equal=True)
     if voicevox is not None:
         values["voicevox_url"] = r.text(voicevox, "voicevox", "url")
         values["voicevox_timeout"] = r.number(voicevox, "voicevox", "timeout_seconds", minimum=0, allow_equal=False)
@@ -397,6 +402,8 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
             thinking_level=values["thinking_level"],
             timeout_seconds=values["gemini_timeout"],
             fallback_models=values["fallback_models"],
+            busy_skip_seconds=values["busy_skip"],
+            rate_limited_skip_seconds=values["rate_limited_skip"],
         ),
         voicevox=VoicevoxSettings(
             url=values["voicevox_url"],

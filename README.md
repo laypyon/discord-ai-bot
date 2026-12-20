@@ -140,6 +140,7 @@ Discord に「アプリケーションが応答しませんでした」と表示
   読み上げでは感情名は読まず、文ごとにその感情の声(persona.toml の `[emotions.○○]`)で読みます。
 - 回答の長さは、文字のときは 300 文字まで、読み上げるときは 120 文字までです(キャラごとに設定)。
 - Gemini が混んでいる・上限に達しているときは、予備のモデルで自動でやり直します。
+  混んでいた・上限に達したモデルはしばらく飛ばして、次の質問からはすぐ予備のモデルに聞きます(早く答えるため)。
   それでもだめなときは、キャラのセリフでお知らせします。
 - 同じ人が 10 秒以内に続けて質問すると、キャラのセリフで少し待ってもらいます(Gemini の無料枠の節約のため)。
 
@@ -164,7 +165,7 @@ Discord に「アプリケーションが応答しませんでした」と表示
 |---|---|---|
 | `[bot]` | `disabled_personas` | 使わないキャラ(開発用サーバーの ID は `.env` の `DEV_GUILD_ID`) |
 | `[history]` | `max_messages`、`max_chars_per_message` | 参考にする直近のメッセージ数(5)、1 件あたりの最大文字数(300) |
-| `[gemini]` | `model`、`fallback_models`、`thinking_level`、`timeout_seconds` | 使うモデル、予備のモデル、考える深さ、待ち時間(モデル 1 つあたり) |
+| `[gemini]` | `model`、`fallback_models`、`thinking_level`、`timeout_seconds`、`busy_skip_seconds`、`rate_limited_skip_seconds` | 使うモデル、予備のモデル、考える深さ、待ち時間(モデル 1 つあたり)、調子の悪いモデルを飛ばす秒数 |
 | `[voicevox]` | `url`、`timeout_seconds` | VOICEVOX の場所と待ち時間 |
 | `[limits]` | `user_cooldown_seconds`、`max_question_chars` | 連続質問の間隔(10 秒)、質問の最大文字数(500) |
 | `[logs]` | `keep_days` | ログを残す日数(14 日) |

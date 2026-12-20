@@ -130,7 +130,7 @@ def test_settingsの問題はまとめて出る(tmp_path: Path):
 
 
 def test_settingsのタイムアウトが0ならエラー(tmp_path: Path):
-    path = _write_settings(tmp_path, "timeout_seconds = 30", "timeout_seconds = 0")
+    path = _write_settings(tmp_path, "timeout_seconds = 15\n# 調子の悪かった", "timeout_seconds = 0\n# 調子の悪かった")
 
     with pytest.raises(ConfigError) as excinfo:
         load_settings(path)
