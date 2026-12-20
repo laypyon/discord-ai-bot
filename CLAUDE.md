@@ -332,12 +332,15 @@ discord-ai-bot/
 
 - **新しい会話を始めたら、まず `docs/decisions.md`(これまでの決定と理由)を読む。** 決定を変えるとき、新しく決めたときは、そのファイルにも追記する。
 
-- 2026-12-20:**段階 0〜10 がすべて完了**(ユーザーが Discord で動作を確認済み)。
-- 2026-12-20:GitHub で公開するため、開発用サーバー ID を `settings.toml` から `.env` の `DEV_GUILD_ID` に移し、Git の履歴からも消した(決定 #72・#73)。自動テストは 218 件。
+- 2026-12-20:**段階 0〜10 がすべて完了**(ユーザーが Discord で動作を確認済み)。自動テストは 218 件。
   - キャラは 2 人:神崎 玲(`hisyo`、`/ask_hisyo`)と怜月(`yoko`、`/ask_yoko`)。アイコン画像も設定済み。
   - 共通コマンド:`/characters` `/join` `/leave` `/history_clear` `/askall` `/talk`。
+- 2026-12-20:**GitHub のリポジトリを公開(public)にした**(決定 #72〜#74)。
+  - 開発用サーバー ID は `settings.toml` から `.env` の `DEV_GUILD_ID` に移した。`.env`・`.env.example` への追記はユーザーが済ませた。
+  - Git の履歴を書き換えて ID を消し、強制 push した。手元の控え(`refs/original`)と reflog も消して掃除済み。
+  - **公開リポジトリなので、サーバー ID・チャンネル ID・ユーザー ID など自分の環境を特定できる値をコミットしない**(§4-1)。
 - 準備はすべて済んでいる:`.env`・`.env.example`(`DEV_GUILD_ID` を含む)、FFmpeg、Python の SSL 証明書、Developer Portal の Message Content Intent、ボットの権限(「ウェブフックの管理」を含む)。
-- Git:ブランチは `main`。GitHub のリポジトリ `laypyon/discord-ai-bot` に push 済み(公開予定)。
+- Git:ブランチは `main`。GitHub の公開リポジトリ `laypyon/discord-ai-bot` に push 済み。
   - 画像を含む大きい push で HTTP 401 が出たため、このリポジトリだけ `http.postBuffer` を大きくしてある。
 - ボットの起動(`python -m app.main`)はユーザーが行う。Claude は起動しない(以前、誤って起動したことがあるため)。
 - 次にやること:決まっていない(新しい依頼を待つ)。
