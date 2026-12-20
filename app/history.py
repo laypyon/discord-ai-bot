@@ -12,6 +12,8 @@
   (本文に感情名をまねて書かないようにするため)。付ける関数もここに置き、形をそろえる。
 - 読めなかったとき(権限がないなど)は、履歴なしで答える。ボットは落とさない。
 - /history_clear で置いた「会話の区切り」より前のメッセージは読まない(メッセージは消さない)。
+- キャラの回答は 1 文ずつ別のメッセージで届く(段階 13)。同じキャラから続けて届いたメッセージは、
+  1 件の発言にまとめてから数える(質問の引用が付いたメッセージが、その発言の始まり)。
 
 このファイルには、キャラ固有の言葉(口調やセリフ)を書かないこと。
 """
@@ -41,9 +43,9 @@ UNKNOWN_BOT_LABEL = "(ボット)"
 # このボットが送った、このタイトルの Embed を区切りとして見分ける(作る側の bot.py もこの値を使う)
 CLEAR_MARKER_TITLE = "会話の区切り"
 
-# 「考え中」の表示や空のメッセージなどを除くと N 件に足りなくなることがあるので、
-# 多めに読んでおく倍率(N=5 なら 15 件まで読む)
-_FETCH_MULTIPLIER = 3
+# 一度に読むメッセージの最大数。キャラの回答は 1 文ずつ別のメッセージなので、1 つの回答が何件にもなる。
+# Discord から 1 回の問い合わせで読めるのは 100 件までなので、その範囲で読む
+_FETCH_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,18 @@ class HistoryLine:
 
     speaker: str
     text: str
+
+
+@dataclass
+class _Entry:
+    """
+    履歴の 1 件(メッセージ 1 件、または同じキャラから続けて届いたメッセージをまとめたもの)。
+    continues … ボットの発言で、質問の引用がない(= 前のメッセージの続きかもしれない)
+    """
+
+    lines: list[HistoryLine]
+    bot_speaker: str | None  # ボットの発言なら、そのキャラの表示名(または「(ボット)」)。人の発言なら None
+    continues: bool
 
 
 # ------------------------------------------------------------
@@ -179,6 +193,32 @@ def message_to_lines(
     return lines
 
 
+def _to_entry(
+    message: Any, bot_user_id: int, persona_names: set[str], max_chars: int, webhook_ids: Collection[int]
+) -> _Entry | None:
+    """メッセージ 1 件を履歴の 1 件にする。使わないメッセージなら None。"""
+    lines = message_to_lines(message, bot_user_id, persona_names, max_chars, webhook_ids)
+    if not lines:
+        return None
+    is_bot = message.author.id == bot_user_id or from_our_webhook(message, webhook_ids)
+    if not is_bot:
+        return _Entry(lines, None, False)
+    # 質問の引用があれば 2 行(質問・回答)になる。1 行だけなら引用のない続きの文
+    return _Entry(lines, lines[-1].speaker, continues=len(lines) == 1)
+
+
+def _merge_into(newer: _Entry, older: _Entry, max_chars: int) -> bool:
+    """
+    新しいほうの 1 件(newer)が、古いほう(older)の続きなら、older に newer をまとめて True を返す。
+    続きとみなすのは、どちらも同じキャラの発言で、newer に質問の引用がないとき。
+    """
+    if not newer.continues or older.bot_speaker is None or older.bot_speaker != newer.bot_speaker:
+        return False
+    last = older.lines[-1]
+    older.lines[-1] = HistoryLine(last.speaker, shorten(last.text + newer.lines[0].text, max_chars))
+    return True
+
+
 def is_clear_marker(message: Any, bot_user_id: int) -> bool:
     """/history_clear で置いた「会話の区切り」か。このボット本体が送ったものだけを区切りとする。"""
     if message.author.id != bot_user_id:
@@ -220,20 +260,23 @@ async def fetch_history(
         return []
 
     names = set(persona_names)
-    picked: list[list[HistoryLine]] = []  # 新しい順。メッセージ 1 件ごとに行のリスト
+    raw: list[_Entry] = []  # 新しい順。メッセージ 1 件ごと
     unreadable = 0
     try:
-        async for message in channel.history(limit=settings.max_messages * _FETCH_MULTIPLIER):
+        async for message in channel.history(limit=_FETCH_LIMIT):
             # 新しい順に読んでいるので、区切りに着いたらそれより前(古いほう)は読まない
             if is_clear_marker(message, bot_user_id):
                 break
             if looks_unreadable(message, bot_user_id, webhook_ids):
                 unreadable += 1
                 continue
-            lines = message_to_lines(message, bot_user_id, names, settings.max_chars_per_message, webhook_ids)
-            if lines:
-                picked.append(lines)
-            if len(picked) >= settings.max_messages:
+            entry = _to_entry(message, bot_user_id, names, settings.max_chars_per_message, webhook_ids)
+            if entry is not None:
+                raw.append(entry)
+            # まとめたあとに N 件そろったら、それ以上は読まない。
+            # ただし、いちばん古く読んだのが「続きの文」なら、N 件目の始まりはまだ古いほうにあるので読み続ける
+            count = _count_entries(raw)
+            if count > settings.max_messages or (count == settings.max_messages and not raw[-1].continues):
                 break
     except discord.Forbidden:
         log.warning(
@@ -251,8 +294,25 @@ async def fetch_history(
             unreadable,
         )
 
-    # 古い順に並べ直して、1 つのリストにする
-    return [line for lines in reversed(picked) for line in lines]
+    # 古い順に並べ直し、同じキャラから続けて届いたメッセージを 1 件にまとめて、直近 N 件を使う
+    entries = _merge_entries(list(reversed(raw)), settings.max_chars_per_message)
+    return [line for entry in entries[-settings.max_messages :] for line in entry.lines]
+
+
+def _merge_entries(oldest_first: list[_Entry], max_chars: int) -> list[_Entry]:
+    """古い順に並んだ履歴の 1 件ずつを見て、前の続きならまとめる。"""
+    merged: list[_Entry] = []
+    for entry in oldest_first:
+        if merged and _merge_into(entry, merged[-1], max_chars):
+            continue
+        # まとめた先を書き換えるので、元の 1 件は書き換えないよう写しを入れる
+        merged.append(_Entry(list(entry.lines), entry.bot_speaker, entry.continues))
+    return merged
+
+
+def _count_entries(newest_first: list[_Entry]) -> int:
+    """まとめたあとの件数(新しい順に並んだ 1 件ずつから数える)。"""
+    return len(_merge_entries(list(reversed(newest_first)), max_chars=10**9))
 
 
 def format_history(lines: list[HistoryLine]) -> str:

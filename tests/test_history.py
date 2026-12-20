@@ -76,6 +76,7 @@ class FakeChannel:
         self.error = error
         self.name = "テスト"
         self.requested_limit: int | None = None
+        self.read_count = 0  # 実際に読まれた件数
 
     def history(self, limit: int):
         self.requested_limit = limit
@@ -84,6 +85,7 @@ class FakeChannel:
             if self.error is not None:
                 raise self.error
             for m in self.messages[:limit]:
+                self.read_count += 1
                 yield m
 
         return generate()
@@ -93,8 +95,8 @@ def settings(max_messages: int = 5, max_chars: int = 300) -> HistorySettings:
     return HistorySettings(max_messages=max_messages, max_chars_per_message=max_chars)
 
 
-def fetch(channel, **kwargs) -> list[HistoryLine]:
-    return asyncio.run(fetch_history(channel, BOT_ID, PERSONA_NAMES, settings(**kwargs)))
+def fetch(channel, webhook_ids=frozenset(), **kwargs) -> list[HistoryLine]:
+    return asyncio.run(fetch_history(channel, BOT_ID, PERSONA_NAMES, settings(**kwargs), webhook_ids=webhook_ids))
 
 
 # ------------------------------------------------------------
@@ -258,7 +260,9 @@ def test_直近N件だけ使い使わないメッセージは数えない():
     lines = fetch(channel, max_messages=2)
 
     assert lines == [HistoryLine("B", "3"), HistoryLine("A", "4")]
-    assert channel.requested_limit == 6  # 使わないメッセージの分も考えて、多めに読む
+    # 1 つの回答が 1 文ずつ何件にも分かれるので、1 回の問い合わせで読める最大の 100 件まで読む
+    assert channel.requested_limit == 100
+    assert channel.read_count == 4  # 3 件目(B)が見つかった時点で読むのをやめる(古い C・D は読まない)
 
 
 def test_件数が0なら読まない():
@@ -415,3 +419,108 @@ def test_人の発言の括弧はそのまま():
     lines = message_to_lines(message(name="佐藤", content="（笑）おはよう"), BOT_ID, PERSONA_NAMES, 300)
 
     assert lines == [HistoryLine("佐藤", "（笑）おはよう")]
+
+
+# ------------------------------------------------------------
+# 1 文ずつ届いたキャラの回答をまとめる(段階 13)
+# ------------------------------------------------------------
+
+
+def sentence_message(sender_name: str, text: str, asker: str | None = None, question: str | None = None):
+    """キャラの名前とアイコンで送った、1 文だけのメッセージ。最初の文には質問の引用が付く。"""
+    body = text if asker is None else format_question_quote(asker, question) + "\n\n" + text
+    embed = discord.Embed(description=body)
+    return message(author_id=OUR_WEBHOOK_ID, name=sender_name, embeds=[embed], webhook_id=OUR_WEBHOOK_ID)
+
+
+def test_同じキャラから続けて届いた文は1件にまとめる():
+    channel = FakeChannel(
+        [  # 新しい順
+            sentence_message("テストalice", format_emotion_line("喜び", "登りたいですね。")),
+            sentence_message("テストalice", format_emotion_line("普通", "高さは3776mです。"), "山田", "富士山は？"),
+            message(name="佐藤", content="こんにちは"),
+        ]
+    )
+
+    lines = fetch(channel, max_messages=5, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [
+        HistoryLine("佐藤", "こんにちは"),
+        HistoryLine("山田", "富士山は？"),
+        HistoryLine("テストalice", "高さは3776mです。登りたいですね。"),
+    ]
+
+
+def test_質問の引用があれば同じキャラでも別の発言():
+    channel = FakeChannel(
+        [
+            sentence_message("テストalice", "二つ目の回答。", "山田", "質問2"),
+            sentence_message("テストalice", "一つ目の続き。"),
+            sentence_message("テストalice", "一つ目の回答。", "山田", "質問1"),
+        ]
+    )
+
+    lines = fetch(channel, max_messages=5, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [
+        HistoryLine("山田", "質問1"),
+        HistoryLine("テストalice", "一つ目の回答。一つ目の続き。"),
+        HistoryLine("山田", "質問2"),
+        HistoryLine("テストalice", "二つ目の回答。"),
+    ]
+
+
+def test_askallのように別のキャラが続けば別の発言():
+    channel = FakeChannel(
+        [
+            sentence_message("テストbob", "b2。"),
+            sentence_message("テストbob", "b1。"),
+            sentence_message("テストalice", "a2。"),
+            sentence_message("テストalice", "a1。", "山田", "質問"),
+        ]
+    )
+
+    lines = fetch(channel, max_messages=5, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [HistoryLine("山田", "質問"), HistoryLine("テストalice", "a1。a2。"), HistoryLine("テストbob", "b1。b2。")]
+
+
+def test_まとめたあとの件数で直近N件を数える():
+    channel = FakeChannel(
+        [
+            sentence_message("テストbob", "b3。"),
+            sentence_message("テストbob", "b2。"),
+            sentence_message("テストbob", "b1。", "山田", "質問2"),
+            sentence_message("テストalice", "a2。"),
+            sentence_message("テストalice", "a1。", "山田", "質問1"),
+            message(name="佐藤", content="古い発言"),
+        ]
+    )
+
+    lines = fetch(channel, max_messages=1, webhook_ids={OUR_WEBHOOK_ID})
+
+    # bob の 3 文が 1 件。それより古い発言は使わない
+    assert lines == [HistoryLine("山田", "質問2"), HistoryLine("テストbob", "b1。b2。b3。")]
+    assert channel.read_count == 3  # 質問の引用が付いた b1 で、bob の発言の始まりまで読めている
+
+
+def test_人の発言のあとのキャラの文は前のキャラの発言にまとめない():
+    channel = FakeChannel(
+        [
+            sentence_message("テストalice", "続き。"),
+            message(name="佐藤", content="割り込み"),
+            sentence_message("テストalice", "最初。", "山田", "質問"),
+        ]
+    )
+
+    lines = fetch(channel, max_messages=5, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines[-2:] == [HistoryLine("佐藤", "割り込み"), HistoryLine("テストalice", "続き。")]
+
+
+def test_まとめた発言も長さの上限で切り詰める():
+    channel = FakeChannel([sentence_message("テストalice", "い" * 8), sentence_message("テストalice", "あ" * 8, "山田", "質問")])
+
+    lines = fetch(channel, max_messages=5, max_chars=10, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines[-1] == HistoryLine("テストalice", "あ" * 8 + "い…")

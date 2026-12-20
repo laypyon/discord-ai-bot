@@ -11,6 +11,7 @@ Discord とのやり取り(ログイン、スラッシュコマンド)。
 質問には Gemini で作った回答を、キャラの名前・色の Embed で返す。
 回答は文ごとに感情が付いている(段階 12)。各文の先頭に「（喜び）」のような感情名を付けて表示し、
 読み上げでは感情名は読まず、文ごとにその感情の声で読む。
+回答は 1 文ずつ別のメッセージで送る(段階 13)。1 キャラ分の文は、ほかの文が割り込まないよう続けて送る。
 送り主はキャラの名前とアイコンにする(Webhook を使う。webhook_sender.py)。使えないときはボット本体の名前で送る。
 Gemini が使えないときは、キャラのセリフ(persona.toml の [messages])で返す。
 ボイスチャンネルにいるときは「音声モード」:短めに答えさせ、キャラの声で読み上げる。
@@ -23,6 +24,7 @@ Gemini が使えないときは、キャラのセリフ(persona.toml の [messag
 # 質問コマンドの引数の型(文字数の上限つき)を、設定の値を使ってその場で作るため。
 # (あの書き方をすると型が文字列のまま扱われ、設定の値を見つけられなくなる)
 
+import asyncio
 import logging
 import random
 import shutil
@@ -222,6 +224,8 @@ class CharacterBot(discord.Client):
         self.cooldown = UserCooldown(settings.limits.user_cooldown_seconds)
         # 読み上げのときの読み方。どのキャラが話すときにも使うので、全キャラ分をまとめておく
         self.readings = {word: reading for p in personas for word, reading in p.readings.items()}
+        # チャンネルごとの「送信中の鍵」。1 キャラ分の文を送っている間に、ほかの回答の文が割り込まないようにする
+        self._send_locks: dict[int, asyncio.Lock] = {}
         # /askall の順番を決めるための乱数(テストでは順番を決め打ちにするため差し替える)
         self.rng = random.Random()
         # スラッシュコマンドをまとめて管理する入れ物
@@ -386,8 +390,7 @@ class CharacterBot(discord.Client):
             persona, asker_name, question, history, max_chars=max_chars, voice=voice_mode
         )
         credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
-        answer_text = format_speech(persona, speech)
-        if await self.send_answer(interaction, persona, asker_name, question, answer_text, credit, notice):
+        if await self.send_speech(interaction, persona, asker_name, question, speech, credit, notice):
             log.info("/%s の返事を送りました(質問者 ID: %s)", persona.command_name, interaction.user.id)
 
     async def answer_all(self, interaction: discord.Interaction, question: str) -> None:
@@ -429,8 +432,8 @@ class CharacterBot(discord.Client):
             )
             credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
             # 質問の引用は 1 人目の回答にだけ載せる(履歴を読むとき、同じ質問が何度も出てこないように)
-            await self.send_answer(
-                interaction, persona, asker_name, question if first else None, format_speech(persona, speech),
+            await self.send_speech(
+                interaction, persona, asker_name, question if first else None, speech,
                 credit, notice, remove_thinking=first,
             )
             if ok:
@@ -493,8 +496,8 @@ class CharacterBot(discord.Client):
             credit, notice = await self.speak_if_in_voice(guild, persona, speech, voice_mode)
             first = index == 0
             # お題は 1 発言目にだけ、質問と同じ形の引用で載せる(履歴を読むとき、お題として読めるように)
-            await self.send_answer(
-                interaction, persona, requester, f"お題:{topic}" if first else None, format_speech(persona, speech),
+            await self.send_speech(
+                interaction, persona, requester, f"お題:{topic}" if first else None, speech,
                 credit, notice, remove_thinking=first,
             )
             if not ok:
@@ -520,37 +523,64 @@ class CharacterBot(discord.Client):
             return None, format_speech(persona, persona.messages.tts_unavailable)
         return None, None
 
-    async def send_answer(
+    def _send_lock(self, channel: object) -> asyncio.Lock:
+        """チャンネルごとの「送信中の鍵」を返す(なければ作る)。"""
+        key = getattr(channel, "id", None) or id(channel)
+        return self._send_locks.setdefault(key, asyncio.Lock())
+
+    async def send_speech(
         self,
         interaction: discord.Interaction,
         persona: Persona,
         asker_name: str,
         question: str | None,
-        answer_text: str,
+        speech: Speech,
         credit: str | None,
         notice: str | None,
         remove_thinking: bool = True,
     ) -> bool:
         """
-        回答を送る。送れたら True。
-        まずキャラの名前とアイコン(Webhook)で送り、送れたら「考え中」の表示を消す
-        (remove_thinking=False なら消さない。/askall の 2 人目からは、もう消してあるため)。
-        Webhook を使えないときは、ボット本体の名前で送る(1 通目は「考え中」の表示が回答に置き換わる)。
+        キャラの発言を、1 文ずつ別のメッセージで送る。全部送れたら True。
+        - 質問の引用(question)は最初の文に、クレジットと読み上げできなかったときのセリフ(notice)は最後の文に付ける。
+        - 送っている間はチャンネルの鍵をかけ、ほかの回答の文が途中に割り込まないようにする。
+        - まずキャラの名前とアイコン(Webhook)で送り、最初の文を送れたら「考え中」の表示を消す
+          (remove_thinking=False なら消さない。/askall や /talk の 2 人目からは、もう消してあるため)。
+        - Webhook を使えないときは、ボット本体の名前で送る。1 件目は「考え中」の表示を置き換える返答になり、
+          2 件目からは追加のメッセージ(フォローアップ)になる。途中で使えなくなったら、残りをボット本体の名前で送る。
         """
-        embed, _ = build_answer_embed(
-            persona, asker_name, question, answer_text, credit=credit, notice=notice, show_author=False
-        )
-        if await self.sender.send(interaction.channel, interaction.guild, persona, embed):
-            if not remove_thinking:
-                return True
-            try:
-                await interaction.delete_original_response()
-            except discord.HTTPException:
-                # 回答は送れているので、「考え中」が残るだけ。ボットは止めない
-                log.warning("/%s の「考え中」の表示を消せませんでした", persona.command_name)
-            return True
+        last = len(speech) - 1
+        use_webhook = True
+        async with self._send_lock(interaction.channel):
+            for index, sentence in enumerate(speech):
+                kwargs = {
+                    "question": question if index == 0 else None,
+                    "answer": format_speech(persona, (sentence,)),
+                    "credit": credit if index == last else None,
+                    "notice": notice if index == last else None,
+                }
+                if use_webhook:
+                    embed, _ = build_answer_embed(persona, asker_name, show_author=False, **kwargs)
+                    if await self.sender.send(interaction.channel, interaction.guild, persona, embed):
+                        if index == 0 and remove_thinking:
+                            await self._remove_thinking(interaction, persona)
+                        continue
+                    use_webhook = False
+                if not await self._send_followup(interaction, persona, asker_name, kwargs):
+                    return False
+        return True
 
-        embed, file = build_answer_embed(persona, asker_name, question, answer_text, credit=credit, notice=notice)
+    async def _remove_thinking(self, interaction: discord.Interaction, persona: Persona) -> None:
+        """「考え中」の表示を消す。消せなくても、回答は送れているのでボットは止めない。"""
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            log.warning("/%s の「考え中」の表示を消せませんでした", persona.command_name)
+
+    async def _send_followup(
+        self, interaction: discord.Interaction, persona: Persona, asker_name: str, kwargs: dict
+    ) -> bool:
+        """ボット本体の名前で 1 文送る(Embed の名前欄にキャラの名前とアイコンを出す)。送れたら True。"""
+        embed, file = build_answer_embed(persona, asker_name, **kwargs)
         try:
             if file is not None:
                 await interaction.followup.send(embed=embed, file=file, allowed_mentions=NO_MENTIONS)

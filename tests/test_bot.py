@@ -874,12 +874,90 @@ def test_talkコマンドの引数(personas):
 TWO_SENTENCES = (Sentence("高さは3776mです。"), Sentence("登ってみたいですね。", "joy"))
 
 
-def test_回答は1文ずつ改行し先頭に感情名を付ける(personas):
-    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES))
+def sent_descriptions(interaction: MagicMock) -> list[str]:
+    """ボット本体の名前で送った(返答・フォローアップ)メッセージの本文を、送った順に返す。"""
+    return [c.kwargs["embed"].description for c in interaction.followup.send.call_args_list]
+
+
+def test_回答は1文ずつ別のメッセージで送り先頭に感情名を付ける(personas):
+    sender = FakeSender(ok=True)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES), sender=sender)
 
     interaction = run_answer(bot, personas[0], question="富士山は？")
 
-    assert sent_description(interaction) == "> 山田さん:富士山は？\n\n（普通）高さは3776mです。\n（喜び）登ってみたいですね。"
+    # 質問の引用は最初の文にだけ載せる
+    assert [embed.description for _, embed in sender.sent] == [
+        "> 山田さん:富士山は？\n\n（普通）高さは3776mです。",
+        "（喜び）登ってみたいですね。",
+    ]
+    interaction.delete_original_response.assert_awaited_once()  # 「考え中」は 1 回だけ消す
+
+
+def test_クレジットと読み上げできないセリフは最後の文に付ける(personas):
+    sender = FakeSender(ok=True)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES), tts=FakeTTS(), voice_queue=FakeQueue(), sender=sender)
+    asyncio.run(bot.answer(voice_interaction(), personas[0], "質問"))
+    first, last = [embed for _, embed in sender.sent]
+    assert first.footer.text is None
+    assert last.footer.text == "VOICEVOX:テスト"
+
+    sender = FakeSender(ok=True)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES), tts=FakeTTS(available=False), voice_queue=FakeQueue(), sender=sender)
+    asyncio.run(bot.answer(voice_interaction(), personas[0], "質問"))
+    first, last = [embed for _, embed in sender.sent]
+    assert first.fields == []
+    assert [(f.name, f.value) for f in last.fields] == [("読み上げ", "（普通）読み上げ不可")]
+
+
+def test_キャラの名前で送れないときは1件目を返答_2件目からをフォローアップで送る(personas):
+    sender = FakeSender(ok=False)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=TWO_SENTENCES), sender=sender)
+
+    interaction = run_answer(bot, personas[0], question="富士山は？")
+
+    # defer のあとの 1 件目の followup.send は「考え中」を置き換える返答、2 件目からは追加のメッセージになる
+    assert sent_descriptions(interaction) == ["> 山田さん:富士山は？\n\n（普通）高さは3776mです。", "（喜び）登ってみたいですね。"]
+    assert all(c.kwargs["embed"].author.name == "テストalice" for c in interaction.followup.send.call_args_list)
+    interaction.delete_original_response.assert_not_awaited()
+
+
+def test_途中でキャラの名前で送れなくなったら残りはボット本体の名前で送る(personas):
+    class FailAfterFirst(FakeSender):
+        async def send(self, channel, guild, persona, embed):
+            await super().send(channel, guild, persona, embed)
+            return len(self.sent) == 1
+
+    sender = FailAfterFirst()
+    three = TWO_SENTENCES + (Sentence("以上です。"),)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer=three), sender=sender)
+
+    interaction = run_answer(bot, personas[0])
+
+    assert len(sender.sent) == 2  # 2 文目で失敗したら、それ以降は Webhook を試さない
+    assert sent_descriptions(interaction) == ["（喜び）登ってみたいですね。", "（普通）以上です。"]
+
+
+def test_1キャラ分の文の途中にほかの回答が割り込まない(personas):
+    class SlowSender(FakeSender):
+        async def send(self, channel, guild, persona, embed):
+            await asyncio.sleep(0)  # 送るたびにほかの処理に順番を譲る
+            return await super().send(channel, guild, persona, embed)
+
+    sender = SlowSender(ok=True)
+    gemini = FakeGemini(answer=TWO_SENTENCES)
+    bot = CharacterBot(make_settings(), personas, gemini, sender=sender)
+    bot.cooldown.seconds = 0
+    alice, bob = personas
+
+    async def both():
+        a, b = fake_interaction(), fake_interaction()
+        b.channel = a.channel  # 同じチャンネル
+        await asyncio.gather(bot.answer(a, alice, "質問1"), bot.answer(b, bob, "質問2"))
+
+    asyncio.run(both())
+
+    who = [persona_id for persona_id, _ in sender.sent]
+    assert who in (["alice", "alice", "bob", "bob"], ["bob", "bob", "alice", "alice"])
 
 
 def test_読み上げは文ごとにその感情の声で_感情名は読まない(personas):
@@ -936,7 +1014,7 @@ def test_固定のセリフも文ごとの感情で表示し読み上げる(pers
 
     asyncio.run(bot.answer(interaction, alice, "質問"))
 
-    assert sent_description(interaction).endswith("\n\n（喜び）混んでる。\n（普通）待ってね。")
+    assert sent_descriptions(interaction) == ["> 山田さん:質問\n\n（喜び）混んでる。", "（普通）待ってね。"]
     assert tts.calls == [("混んでる。", 2), ("待ってね。", 1)]
 
 
