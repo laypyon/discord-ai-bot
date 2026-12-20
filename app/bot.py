@@ -220,7 +220,7 @@ class CharacterBot(discord.Client):
     def command_guild(self) -> discord.Object | None:
         """
         コマンドを登録するサーバー。
-        settings.toml の dev_guild_id が 0 でなければそのサーバーだけ(すぐ反映される)、
+        .env の DEV_GUILD_ID が 0 でなければそのサーバーだけ(すぐ反映される)、
         0 なら None(全サーバー向け。反映まで時間がかかることがある)。
         """
         guild_id = self.settings.bot.dev_guild_id
@@ -716,7 +716,7 @@ class CharacterBot(discord.Client):
             log.error(
                 "%s にコマンドを登録できませんでした。ボットがそのサーバーに招待されているか、"
                 "招待するときに applications.commands にチェックを入れたか、"
-                "settings.toml の dev_guild_id が正しいかを確認してください",
+                ".env の DEV_GUILD_ID が正しいかを確認してください",
                 where,
             )
             return
@@ -764,7 +764,7 @@ class CharacterBot(discord.Client):
         guild_id = self.settings.bot.dev_guild_id
         if guild_id and self.get_guild(guild_id) is None:
             log.warning(
-                "開発用サーバー(ID: %s)にボットが参加していません。ボットを招待するか、dev_guild_id を確認してください",
+                "開発用サーバー(ID: %s)にボットが参加していません。ボットを招待するか、.env の DEV_GUILD_ID を確認してください",
                 guild_id,
             )
 

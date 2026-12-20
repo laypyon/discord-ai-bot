@@ -35,3 +35,15 @@ def test_ログをlogsフォルダに書き出す(tmp_path, monkeypatch, clean_r
     text = (tmp_path / "logs" / "bot.log").read_text(encoding="utf-8")
     assert "テストの記録" in text
     assert "AFC is enabled" not in text
+
+
+def test_開発用サーバーのIDはenvから設定に入る(monkeypatch, capsys):
+    # 本物の .env は読まず、仮の値を返すようにする
+    fake = config.Secrets(discord_bot_token="dummy", gemini_api_key="dummy", dev_guild_id=1234)
+    monkeypatch.setattr(config, "load_secrets", lambda: fake)
+
+    result = main.check_all()
+
+    assert result is not None
+    settings, _secrets, _personas = result
+    assert settings.bot.dev_guild_id == 1234

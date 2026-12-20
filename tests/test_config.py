@@ -66,6 +66,34 @@ def test_envの値が空ならすべての項目をエラーにする(tmp_path: 
     ]
 
 
+def _write_env(tmp_path: Path, extra: str = "") -> Path:
+    env = tmp_path / ".env"
+    env.write_text(f"DISCORD_BOT_TOKEN=dummy-token\nGEMINI_API_KEY=dummy-key\n{extra}", encoding="utf-8")
+    return env
+
+
+def test_開発用サーバーのIDを省略すると0(tmp_path: Path):
+    assert load_secrets(_write_env(tmp_path)).dev_guild_id == 0
+    assert load_secrets(_write_env(tmp_path, "DEV_GUILD_ID=\n")).dev_guild_id == 0
+
+
+def test_開発用サーバーのIDを読める(tmp_path: Path):
+    secrets = load_secrets(_write_env(tmp_path, 'DEV_GUILD_ID="1234567890"\n'))
+
+    assert secrets.dev_guild_id == 1234567890
+    assert "1234567890" not in repr(secrets)  # 公開したくない値なので表示しない
+
+
+def test_開発用サーバーのIDが数字でなければエラー(tmp_path: Path):
+    with pytest.raises(ConfigError) as excinfo:
+        load_secrets(_write_env(tmp_path, "DEV_GUILD_ID=abc123\n"))
+
+    assert excinfo.value.problems == [
+        "`.env` の DEV_GUILD_ID は数字だけで書いてください(全サーバー向けにするなら空にします)"
+    ]
+    assert "abc123" not in excinfo.value.problems[0]
+
+
 # ------------------------------------------------------------
 # settings.toml
 # ------------------------------------------------------------
@@ -201,3 +229,18 @@ def test_talkの発言の数は2以上(tmp_path):
         load_settings(path)
 
     assert 'settings.toml: [talk] の "max_turns" は 2 以上にしてください(今は 1)' in excinfo.value.problems
+
+
+def test_settingsにdev_guild_idが残っていたらenvへの移動を案内する(tmp_path: Path):
+    path = _write_settings(tmp_path, "[bot]\n", "[bot]\ndev_guild_id = 1234\n")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert len(excinfo.value.problems) == 1
+    assert "DEV_GUILD_ID に移しました" in excinfo.value.problems[0]
+
+
+def test_本物のsettings_tomlにサーバーIDを書かない():
+    # 公開リポジトリにサーバー ID が載らないようにするため(.env の DEV_GUILD_ID に書く)
+    assert load_settings(config.SETTINGS_PATH).bot.dev_guild_id == 0

@@ -48,10 +48,10 @@ discord-ai-bot/
 ├── CLAUDE.md            … この方針ファイル
 ├── README.md            … 使い方(セットアップ、起動、キャラの追加方法)
 ├── requirements.txt     … バージョン固定したライブラリ一覧
-├── .env                 … トークンと API キー(Git 対象外・Claude は読まない)
+├── .env                 … トークンと API キー、開発用サーバー ID(Git 対象外・Claude は読まない)
 ├── .env.example         … .env に必要な項目の見本(値は空)
 ├── .gitignore
-├── settings.toml        … 秘密でない設定(履歴件数、VOICEVOX の URL、無効キャラ、開発用サーバー ID など)
+├── settings.toml        … 秘密でない設定(履歴件数、VOICEVOX の URL、無効キャラなど)
 ├── pytest.ini           … 自動テストの設定(tests/ から app を読み込めるようにする)
 ├── personas/
 │   ├── _template/persona.toml   … 新キャラを作るときのひな形(読み込まれない)
@@ -80,18 +80,21 @@ discord-ai-bot/
 
 ## 4. 設定ファイル
 
-### 4-1. `.env`(秘密の値だけ)
+### 4-1. `.env`(秘密の値と、公開したくない値)
 
 - **Claude は `.env` を読まない・表示しない・中身を推測して書かない。** 必要な項目は `.env.example` で示す。
 - 項目(予定):
   - `DISCORD_BOT_TOKEN` … Discord ボットのトークン
   - `GEMINI_API_KEY` … Gemini の API キー
-- 起動時に値が空なら、「`.env` の ○○ が設定されていません」と日本語で表示して止める(値そのものはログにも出さない)。
+  - `DEV_GUILD_ID` … 開発用サーバーの ID(任意。空・省略なら 0 = 全サーバー向け)。
+    秘密ではないが、公開リポジトリに載せないため `.env` に置く(決定 #72)。数字以外ならエラー(値はエラー文に出さない)。
+- **リポジトリは GitHub で公開する前提。** サーバー ID・チャンネル ID・ユーザー ID など、自分の環境を特定できる値は Git に入れるファイルに書かない。
+- 起動時に `DISCORD_BOT_TOKEN`・`GEMINI_API_KEY` が空なら、「`.env` の ○○ が設定されていません」と日本語で表示して止める(値そのものはログにも出さない)。
 
 ### 4-2. `settings.toml`(秘密でない設定)
 
 - 項目と説明は `settings.toml` 本体のコメントが正。項目を増やしたらそちらに説明を書く。
-- 主な項目:`[bot]` 開発用サーバー ID・無効キャラ、`[history]` 履歴件数・1件の最大文字数、
+- 主な項目:`[bot]` 無効キャラ、`[history]` 履歴件数・1件の最大文字数、
   `[gemini]` モデル名・予備のモデル・thinking_level・タイムアウト、`[voicevox]` URL・タイムアウト、`[limits]` クールダウン秒数・質問文の最大文字数、`[logs]` ログを残す日数、`[talk]` `/talk` の発言の数(初期値・上限)と 1 発言の最大文字数。
 - Gemini 3 系のモデルでは temperature などの調整項目を使わず、考える深さは `thinking_level` で指定する(公式の移行ガイドより)。
 
@@ -214,7 +217,7 @@ discord-ai-bot/
 
 ### 6-6. コマンドの登録
 
-- `settings.toml` の `dev_guild_id` が設定されていれば、**そのサーバーにだけ登録**してすぐ反映させる(開発用)。
+- `.env` の `DEV_GUILD_ID` が設定されていれば、**そのサーバーにだけ登録**してすぐ反映させる(開発用)。
 - 0 ならグローバル登録(本番用。反映に時間がかかることがある)。
 - 登録(同期)は起動時に 1 回だけ行う。
 
@@ -329,11 +332,12 @@ discord-ai-bot/
 
 - **新しい会話を始めたら、まず `docs/decisions.md`(これまでの決定と理由)を読む。** 決定を変えるとき、新しく決めたときは、そのファイルにも追記する。
 
-- 2026-12-20:**段階 0〜10 がすべて完了**(ユーザーが Discord で動作を確認済み)。自動テストは 212 件。
+- 2026-12-20:**段階 0〜10 がすべて完了**(ユーザーが Discord で動作を確認済み)。
+- 2026-12-20:GitHub で公開するため、開発用サーバー ID を `settings.toml` から `.env` の `DEV_GUILD_ID` に移し、Git の履歴からも消した(決定 #72・#73)。自動テストは 218 件。
   - キャラは 2 人:神崎 玲(`hisyo`、`/ask_hisyo`)と怜月(`yoko`、`/ask_yoko`)。アイコン画像も設定済み。
   - 共通コマンド:`/characters` `/join` `/leave` `/history_clear` `/askall` `/talk`。
-- 準備はすべて済んでいる:`.env`・`.env.example`、`dev_guild_id`、FFmpeg、Python の SSL 証明書、Developer Portal の Message Content Intent、ボットの権限(「ウェブフックの管理」を含む)。
-- Git:ブランチは `main`。GitHub の非公開リポジトリ `laypyon/discord-ai-bot` に push 済み。
+- 準備はすべて済んでいる:`.env`・`.env.example`(`DEV_GUILD_ID` を含む)、FFmpeg、Python の SSL 証明書、Developer Portal の Message Content Intent、ボットの権限(「ウェブフックの管理」を含む)。
+- Git:ブランチは `main`。GitHub のリポジトリ `laypyon/discord-ai-bot` に push 済み(公開予定)。
   - 画像を含む大きい push で HTTP 401 が出たため、このリポジトリだけ `http.postBuffer` を大きくしてある。
 - ボットの起動(`python -m app.main`)はユーザーが行う。Claude は起動しない(以前、誤って起動したことがあるため)。
 - 次にやること:決まっていない(新しい依頼を待つ)。

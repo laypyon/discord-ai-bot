@@ -1,7 +1,8 @@
 """
 設定の読み込み。
 
-- .env           … 秘密の値(Discord のトークン、Gemini の API キー)
+- .env           … 秘密の値(Discord のトークン、Gemini の API キー)と、
+                   公開したくない値(開発用サーバーの ID)
 - settings.toml  … 秘密でない設定(履歴の件数、モデル名など)
 
 読み込むときに中身をチェックし、問題があれば 1 件目で止めずに全部まとめて
@@ -27,6 +28,9 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 
 # .env に必ず書いてほしい項目
 REQUIRED_SECRETS = ("DISCORD_BOT_TOKEN", "GEMINI_API_KEY")
+# .env に書いてもよい項目(省略・空なら 0 = 全サーバー向けに登録)。
+# サーバー ID は秘密ではないが、GitHub で公開するリポジトリに載せないよう .env に置く
+DEV_GUILD_ID_KEY = "DEV_GUILD_ID"
 
 
 class ConfigError(Exception):
@@ -53,6 +57,8 @@ class Secrets:
     # repr=False にすると、print やログにこのオブジェクトを出しても値が表示されない(うっかり漏れるのを防ぐ)
     discord_bot_token: str = field(repr=False)
     gemini_api_key: str = field(repr=False)
+    # 開発用サーバーの ID(0 なら全サーバー向け)。公開したくない値なので、これも表示しない
+    dev_guild_id: int = field(default=0, repr=False)
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -92,12 +98,24 @@ def load_secrets(env_path: Path = ENV_PATH) -> Secrets:
 
     values = _read_env_file(env_path)
     problems = [f"`.env` の {key} が設定されていません" for key in REQUIRED_SECRETS if not values.get(key, "").strip()]
+
+    # 開発用サーバーの ID(任意)。数字だけを受け付ける
+    dev_guild_id = 0
+    raw_guild_id = values.get(DEV_GUILD_ID_KEY, "").strip()
+    if raw_guild_id:
+        if raw_guild_id.isascii() and raw_guild_id.isdigit():
+            dev_guild_id = int(raw_guild_id)
+        else:
+            # 値そのものはエラー文に入れない(公開したくない値のため)
+            problems.append(f"`.env` の {DEV_GUILD_ID_KEY} は数字だけで書いてください(全サーバー向けにするなら空にします)")
+
     if problems:
         raise ConfigError(problems)
 
     return Secrets(
         discord_bot_token=values["DISCORD_BOT_TOKEN"].strip(),
         gemini_api_key=values["GEMINI_API_KEY"].strip(),
+        dev_guild_id=dev_guild_id,
     )
 
 
@@ -109,8 +127,9 @@ def load_secrets(env_path: Path = ENV_PATH) -> Secrets:
 
 @dataclass(frozen=True)
 class BotSettings:
-    dev_guild_id: int
     disabled_personas: tuple[str, ...]
+    # 開発用サーバーの ID。settings.toml ではなく .env の DEV_GUILD_ID から入れる(main.py で差し替える)
+    dev_guild_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -308,7 +327,12 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
 
     values: dict[str, Any] = {}
     if bot is not None:
-        values["dev_guild_id"] = r.integer(bot, "bot", "dev_guild_id", minimum=0)
+        if "dev_guild_id" in bot:
+            # 以前は settings.toml に書いていた。公開リポジトリに ID が載らないよう .env に移した
+            r.problems.append(
+                'settings.toml: [bot] の "dev_guild_id" は `.env` の DEV_GUILD_ID に移しました。'
+                "settings.toml からその行を消し、値を `.env` に書いてください"
+            )
         values["disabled_personas"] = r.text_list(bot, "bot", "disabled_personas")
     if history is not None:
         # 0 なら「履歴を使わない」という意味になる
@@ -363,10 +387,7 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
         raise ConfigError(r.problems)
 
     return Settings(
-        bot=BotSettings(
-            dev_guild_id=values["dev_guild_id"],
-            disabled_personas=values["disabled_personas"],
-        ),
+        bot=BotSettings(disabled_personas=values["disabled_personas"]),
         history=HistorySettings(
             max_messages=values["max_messages"],
             max_chars_per_message=values["max_chars_per_message"],

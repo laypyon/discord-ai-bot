@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import logging.handlers
 import sys
@@ -45,6 +46,12 @@ def check_all() -> tuple[config.Settings, config.Secrets, LoadResult] | None:
         secrets = config.load_secrets()
     except config.ConfigError as e:
         config_problems += e.problems
+
+    # 開発用サーバーの ID は .env から読むので、ここで設定に入れる
+    if settings is not None and secrets is not None:
+        settings = dataclasses.replace(
+            settings, bot=dataclasses.replace(settings.bot, dev_guild_id=secrets.dev_guild_id)
+        )
 
     # 3. キャラ定義。無効にするキャラの一覧が settings.toml にあるので、
     #    settings.toml を読めたときだけチェックする
