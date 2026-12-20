@@ -2,11 +2,14 @@
 会話の履歴(チャンネルの直近のメッセージ)を読み、Gemini に渡す形に整える。
 
 - 人どうしの会話も含めて、流れに沿った回答をさせるために使う。
-- ボット自身の回答は、Embed の名前欄(author)の表示名で「どのキャラの発言か」を見分ける。
+- ボット自身の回答は、「どのキャラの発言か」を次の方法で見分ける。
+  - キャラの名前とアイコンで送った回答(このボットの送信口 = Webhook から届いたもの):送り主の名前
+  - ボット本体の名前で送った回答:Embed の名前欄(author)の表示名
   分からないとき(表示名を変えた、キャラを消したなど)は「(ボット)」とする。
 - スラッシュコマンドの質問文はチャンネルに残らないので、回答の Embed の先頭に載せた
   引用(> ○○さん:質問)から取り出す。引用を作る関数もここに置き、作る側と読む側で形をそろえる。
 - 読めなかったとき(権限がないなど)は、履歴なしで答える。ボットは落とさない。
+- /history_clear で置いた「会話の区切り」より前のメッセージは読まない(メッセージは消さない)。
 
 このファイルには、キャラ固有の言葉(口調やセリフ)を書かないこと。
 """
@@ -14,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +33,10 @@ _QUOTE_PREFIX = "> "
 
 # キャラの回答かどうか分からないボットの発言に付けるラベル
 UNKNOWN_BOT_LABEL = "(ボット)"
+
+# /history_clear で置く「会話の区切り」の Embed のタイトル。
+# このボットが送った、このタイトルの Embed を区切りとして見分ける(作る側の bot.py もこの値を使う)
+CLEAR_MARKER_TITLE = "会話の区切り"
 
 # 「考え中」の表示や空のメッセージなどを除くと N 件に足りなくなることがあるので、
 # 多めに読んでおく倍率(N=5 なら 15 件まで読む)
@@ -97,18 +104,29 @@ def shorten(text: str, max_chars: int) -> str:
     return text[: max_chars - 1] + "…"
 
 
+def from_our_webhook(message: Any, webhook_ids: Collection[int]) -> bool:
+    """このボットの送信口(Webhook)から、キャラの名前とアイコンで送ったメッセージか。"""
+    return message.webhook_id is not None and message.webhook_id in webhook_ids
+
+
 def message_to_lines(
-    message: Any, bot_user_id: int, persona_names: set[str], max_chars: int
+    message: Any,
+    bot_user_id: int,
+    persona_names: set[str],
+    max_chars: int,
+    webhook_ids: Collection[int] = frozenset(),
 ) -> list[HistoryLine]:
     """
     Discord のメッセージ 1 件を、履歴の行に変える。使わないメッセージなら空のリストを返す。
     ボットの回答 1 件からは「質問者の質問」と「キャラの回答」の 2 行ができる。
+    webhook_ids … このボットの送信口の ID(キャラの名前とアイコンで送った回答を見分けるため)
     """
     # 参加・ピン留めなどのお知らせ(システムメッセージ)と、「考え中」の表示は使わない
     if message.is_system() or message.flags.loading:
         return []
 
-    if message.author.id != bot_user_id:
+    via_webhook = from_our_webhook(message, webhook_ids)
+    if message.author.id != bot_user_id and not via_webhook:
         # 人(や他のボット)の発言。clean_content はメンションを「@名前」の形にした本文
         text = message.clean_content.strip()
         if not text:
@@ -120,7 +138,9 @@ def message_to_lines(
     for embed in message.embeds:
         if not embed.description:
             continue
-        speaker = embed.author.name if embed.author.name in persona_names else UNKNOWN_BOT_LABEL
+        # 送信口から送った回答は送り主の名前、ボット本体で送った回答は Embed の名前欄がキャラの表示名
+        name = message.author.display_name if via_webhook else embed.author.name
+        speaker = name if name in persona_names else UNKNOWN_BOT_LABEL
         asker, question, answer = parse_answer_body(embed.description)
         if asker and question:
             lines.append(HistoryLine(asker, shorten(question, max_chars)))
@@ -133,12 +153,19 @@ def message_to_lines(
     return lines
 
 
-def looks_unreadable(message: Any, bot_user_id: int) -> bool:
+def is_clear_marker(message: Any, bot_user_id: int) -> bool:
+    """/history_clear で置いた「会話の区切り」か。このボット本体が送ったものだけを区切りとする。"""
+    if message.author.id != bot_user_id:
+        return False
+    return any(embed.title == CLEAR_MARKER_TITLE for embed in message.embeds)
+
+
+def looks_unreadable(message: Any, bot_user_id: int, webhook_ids: Collection[int] = frozenset()) -> bool:
     """
     人の発言なのに本文も添付も何もない = Message Content Intent がなく本文を読めていない可能性が高い。
     (Discord では、本文も添付もスタンプもないメッセージは送れないため)
     """
-    if message.author.id == bot_user_id or message.is_system():
+    if message.author.id == bot_user_id or from_our_webhook(message, webhook_ids) or message.is_system():
         return False
     return not (message.content or message.attachments or message.stickers or message.embeds or message.poll)
 
@@ -149,11 +176,16 @@ def looks_unreadable(message: Any, bot_user_id: int) -> bool:
 
 
 async def fetch_history(
-    channel: Any, bot_user_id: int, persona_names: Iterable[str], settings: HistorySettings
+    channel: Any,
+    bot_user_id: int,
+    persona_names: Iterable[str],
+    settings: HistorySettings,
+    webhook_ids: Collection[int] = frozenset(),
 ) -> list[HistoryLine]:
     """
     チャンネルの直近のメッセージを最大 settings.max_messages 件読み、古い順の履歴の行にして返す。
     読めなかったときは空のリストを返す(ボットは落とさず、ログに記録する)。
+    webhook_ids … このボットの送信口の ID(キャラの名前とアイコンで送った回答を見分けるため)
     """
     if settings.max_messages == 0:
         return []
@@ -166,10 +198,13 @@ async def fetch_history(
     unreadable = 0
     try:
         async for message in channel.history(limit=settings.max_messages * _FETCH_MULTIPLIER):
-            if looks_unreadable(message, bot_user_id):
+            # 新しい順に読んでいるので、区切りに着いたらそれより前(古いほう)は読まない
+            if is_clear_marker(message, bot_user_id):
+                break
+            if looks_unreadable(message, bot_user_id, webhook_ids):
                 unreadable += 1
                 continue
-            lines = message_to_lines(message, bot_user_id, names, settings.max_chars_per_message)
+            lines = message_to_lines(message, bot_user_id, names, settings.max_chars_per_message, webhook_ids)
             if lines:
                 picked.append(lines)
             if len(picked) >= settings.max_messages:

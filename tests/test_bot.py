@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -19,6 +20,7 @@ from app.bot import (
     build_answer_body,
     build_answer_embed,
     build_characters_embed,
+    build_clear_marker_embed,
     format_question_quote,
 )
 from app.gemini_client import GeminiError, GeminiRateLimited
@@ -34,20 +36,73 @@ class FakeGemini:
         self.error = error
         self.calls: list[dict] = []
 
-    async def ask(self, persona, asker_name, question, max_chars, history=None, voice=False):
+    async def ask(self, persona, asker_name, question, max_chars, history=None, voice=False, others=None):
+        call = {
+            "persona": persona.id,
+            "asker": asker_name,
+            "question": question,
+            "max_chars": max_chars,
+            "history": history,
+            "voice": voice,
+        }
+        if others is not None:  # /askall で、先に答えたキャラの回答が渡されたときだけ記録する
+            call["others"] = others
+        self.calls.append(call)
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+    async def talk(self, persona, requester_name, topic, partner_names, max_chars, turn_index, total_turns,
+                   history=None, transcript=None, voice=False):
         self.calls.append(
             {
                 "persona": persona.id,
-                "asker": asker_name,
-                "question": question,
+                "requester": requester_name,
+                "topic": topic,
+                "partners": partner_names,
                 "max_chars": max_chars,
-                "history": history,
+                "turn": (turn_index, total_turns),
+                "transcript": transcript,
                 "voice": voice,
             }
         )
         if self.error is not None:
             raise self.error
         return self.answer
+
+
+class ScriptedGemini(FakeGemini):
+    """呼ばれるたびに、決めた順に答える(エラーを入れると、その回はエラーを出す)。"""
+
+    def __init__(self, results: list) -> None:
+        super().__init__()
+        self.results = list(results)
+
+    async def ask(self, persona, *args, **kwargs):
+        self.answer = self.results.pop(0)
+        self.error = self.answer if isinstance(self.answer, Exception) else None
+        return await super().ask(persona, *args, **kwargs)
+
+    async def talk(self, persona, *args, **kwargs):
+        self.answer = self.results.pop(0)
+        self.error = self.answer if isinstance(self.answer, Exception) else None
+        return await super().talk(persona, *args, **kwargs)
+
+
+class FakeSender:
+    """キャラの名前とアイコンで送る係の偽物。ok=True なら送れたことにする。"""
+
+    def __init__(self, ok: bool = True, webhook_ids: set[int] | None = None) -> None:
+        self.ok = ok
+        self.webhook_ids = webhook_ids or set()
+        self.sent: list[tuple[str, discord.Embed]] = []
+
+    async def send(self, channel, guild, persona, embed):
+        self.sent.append((persona.id, embed))
+        return self.ok
+
+    async def known_webhook_ids(self, channel, guild):
+        return self.webhook_ids
 
 
 def fake_interaction(user_name: str = "山田") -> MagicMock:
@@ -57,6 +112,7 @@ def fake_interaction(user_name: str = "山田") -> MagicMock:
     interaction.user.id = 42
     interaction.response.defer = AsyncMock()
     interaction.followup.send = AsyncMock()
+    interaction.delete_original_response = AsyncMock()
     interaction.guild.voice_client = None  # ボイスチャンネルには参加していない
     return interaction
 
@@ -145,14 +201,14 @@ def test_開発用サーバーにキャラ別コマンドと共通コマンド�
 
     guild_commands = bot.tree.get_commands(guild=discord.Object(id=1234))
 
-    assert sorted(c.name for c in guild_commands) == ["ask_alice", "ask_bob", "characters", "join", "leave"]
+    assert sorted(c.name for c in guild_commands) == ["ask_alice", "ask_bob", "askall", "characters", "history_clear", "join", "leave", "talk"]
     assert bot.tree.get_commands() == []  # 全サーバー向けには登録しない
 
 
 def test_開発用サーバーIDが0なら全サーバー向けに登録される(personas):
     bot = CharacterBot(make_settings(dev_guild_id=0), personas, FakeGemini())
 
-    assert sorted(c.name for c in bot.tree.get_commands()) == ["ask_alice", "ask_bob", "characters", "join", "leave"]
+    assert sorted(c.name for c in bot.tree.get_commands()) == ["ask_alice", "ask_bob", "askall", "characters", "history_clear", "join", "leave", "talk"]
 
 
 def test_質問コマンドの説明と引数(personas):
@@ -452,3 +508,317 @@ def test_連続で質問するとキャラのcooldownセリフを本人にだけ
     interaction.response.send_message.assert_awaited_once_with("少し待って", ephemeral=True)
     interaction.followup.send.assert_not_called()
     assert len(gemini.calls) == 1  # Gemini には 2 回目を問い合わせない
+
+
+# ------------------------------------------------------------
+# キャラの名前とアイコンで送る(Webhook)
+# ------------------------------------------------------------
+
+
+def test_キャラの名前とアイコンで送れたら考え中の表示を消す(personas):
+    sender = FakeSender(ok=True)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer="回答です"), sender=sender)
+
+    interaction = run_answer(bot, personas[1], question="質問")
+
+    [(persona_id, embed)] = sender.sent
+    assert persona_id == "bob"
+    assert embed.description == "> 山田さん:質問\n\n回答です"
+    assert embed.author.name is None  # 送り主の欄にキャラの名前が出るので、Embed の名前欄は使わない
+    assert embed.color == discord.Colour(0x123ABC)
+    interaction.delete_original_response.assert_awaited_once()
+    interaction.followup.send.assert_not_awaited()  # ボット本体の名前では送らない
+
+
+def test_キャラの名前で送れないときはボット本体の名前で送る(personas):
+    sender = FakeSender(ok=False)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(answer="回答です"), sender=sender)
+
+    interaction = run_answer(bot, personas[0])
+
+    embed = interaction.followup.send.call_args.kwargs["embed"]
+    assert embed.author.name == "テストalice"  # どのキャラの回答か分かるよう、Embed の名前欄に出す
+    interaction.delete_original_response.assert_not_awaited()
+
+
+def test_考え中の表示を消せなくても落ちない(personas):
+    bot = CharacterBot(make_settings(), personas, FakeGemini(), sender=FakeSender(ok=True))
+    interaction = fake_interaction()
+    interaction.delete_original_response.side_effect = discord.HTTPException(MagicMock(status=500), "失敗")
+
+    asyncio.run(bot.answer(interaction, personas[0], "質問"))  # 例外が外に出なければ成功
+
+    interaction.followup.send.assert_not_awaited()  # 回答は送れているので、二重には送らない
+
+
+def test_音声モードでもキャラの名前で送りクレジットを載せる(personas):
+    sender = FakeSender(ok=True)
+    bot = CharacterBot(
+        make_settings(), personas, FakeGemini(), tts=FakeTTS(), voice_queue=FakeQueue(), sender=sender
+    )
+
+    asyncio.run(bot.answer(voice_interaction(), personas[0], "質問"))
+
+    [(_, embed)] = sender.sent
+    assert embed.footer.text == "VOICEVOX:テスト"
+
+
+def test_履歴を読むときこのボットの送信口のIDを渡す(personas, monkeypatch):
+    captured = {}
+
+    async def fake_fetch(channel, bot_user_id, persona_names, settings, webhook_ids=frozenset()):
+        captured["webhook_ids"] = webhook_ids
+        return []
+
+    monkeypatch.setattr("app.bot.fetch_history", fake_fetch)
+    bot = CharacterBot(make_settings(), personas, FakeGemini(), sender=FakeSender(webhook_ids={555}))
+    monkeypatch.setattr(CharacterBot, "user", SimpleNamespace(id=999))
+
+    asyncio.run(bot.read_history(MagicMock(), MagicMock()))
+
+    assert captured["webhook_ids"] == {555}
+
+
+# ------------------------------------------------------------
+# 会話の区切り(/history_clear)
+# ------------------------------------------------------------
+
+
+def test_history_clearはチャンネルの全員に見える区切りを置く(personas):
+    bot = CharacterBot(make_settings(), personas, FakeGemini())
+    interaction = fake_interaction()
+    interaction.response.send_message = AsyncMock()
+
+    asyncio.run(bot.clear_history(interaction))
+
+    kwargs = interaction.response.send_message.call_args.kwargs
+    assert kwargs["embed"].title == "会話の区切り"
+    assert "ephemeral" not in kwargs  # 履歴の目印なので、本人だけの表示にはしない
+
+
+def test_区切りを置けなくても落ちない(personas):
+    bot = CharacterBot(make_settings(), personas, FakeGemini())
+    interaction = fake_interaction()
+    interaction.response.send_message = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "失敗"))
+
+    asyncio.run(bot.clear_history(interaction))  # 例外が外に出なければ成功
+
+
+def test_区切りのEmbedのタイトルは履歴で見分ける値と同じ():
+    from app.history import CLEAR_MARKER_TITLE
+
+    assert build_clear_marker_embed().title == CLEAR_MARKER_TITLE
+
+
+# ------------------------------------------------------------
+# 全キャラに質問(/askall)
+# ------------------------------------------------------------
+
+
+class FixedOrder:
+    """順番を決め打ちにする乱数の偽物(sample で、名前の逆順に並べて返す)。"""
+
+    def sample(self, population, k):
+        return sorted(population, key=lambda p: p.id, reverse=True)[:k]
+
+
+def askall_bot(personas, gemini, sender=None, **kwargs) -> CharacterBot:
+    bot = CharacterBot(make_settings(), personas, gemini, sender=sender or FakeSender(ok=True), **kwargs)
+    bot.rng = FixedOrder()  # bob → alice の順
+    return bot
+
+
+def test_askallは全キャラが決めた順番で答える(personas):
+    gemini = ScriptedGemini(["bobの回答", "aliceの回答"])
+    sender = FakeSender(ok=True)
+    bot = askall_bot(personas, gemini, sender)
+    interaction = fake_interaction()
+
+    asyncio.run(bot.answer_all(interaction, "おすすめの本は？"))
+
+    assert [c["persona"] for c in gemini.calls] == ["bob", "alice"]
+    assert [persona_id for persona_id, _ in sender.sent] == ["bob", "alice"]
+    interaction.response.defer.assert_awaited_once_with(thinking=True)
+    interaction.delete_original_response.assert_awaited_once()  # 「考え中」は 1 回だけ消す
+
+
+def test_askallの後のキャラは前のキャラの回答を読む(personas):
+    gemini = ScriptedGemini(["bobの回答", "aliceの回答"])
+    bot = askall_bot(personas, gemini)
+
+    asyncio.run(bot.answer_all(fake_interaction(), "質問"))
+
+    assert "others" not in gemini.calls[0]  # 1 人目には、ほかの回答はない
+    assert gemini.calls[1]["others"] == [HistoryLine("テストbob", "bobの回答")]
+
+
+def test_askallで質問の引用は1人目の回答にだけ載せる(personas):
+    sender = FakeSender(ok=True)
+    bot = askall_bot(personas, ScriptedGemini(["bobの回答", "aliceの回答"]), sender)
+
+    asyncio.run(bot.answer_all(fake_interaction(), "質問"))
+
+    assert sender.sent[0][1].description == "> 山田さん:質問\n\nbobの回答"
+    assert sender.sent[1][1].description == "aliceの回答"
+
+
+def test_askallで回答を得られなかったセリフは次のキャラに渡さない(personas):
+    gemini = ScriptedGemini([GeminiRateLimited("429"), "aliceの回答"])
+    sender = FakeSender(ok=True)
+    bot = askall_bot(personas, gemini, sender)
+
+    asyncio.run(bot.answer_all(fake_interaction(), "質問"))
+
+    assert sender.sent[0][1].description.endswith("混雑中")  # bob はセリフで返す
+    assert "others" not in gemini.calls[1]  # alice にはセリフを渡さない
+
+
+def test_askallでキャラの名前で送れないときはボット本体の名前で全員分送る(personas):
+    bot = askall_bot(personas, ScriptedGemini(["bobの回答", "aliceの回答"]), FakeSender(ok=False))
+    interaction = fake_interaction()
+
+    asyncio.run(bot.answer_all(interaction, "質問"))
+
+    embeds = [call.kwargs["embed"] for call in interaction.followup.send.call_args_list]
+    assert [e.author.name for e in embeds] == ["テストbob", "テストalice"]
+    interaction.delete_original_response.assert_not_awaited()
+
+
+def test_askallは音声モードなら順番に読み上げる(personas):
+    tts, queue = FakeTTS(), FakeQueue()
+    gemini = ScriptedGemini(["bobの回答", "aliceの回答"])
+    bot = askall_bot(personas, gemini, tts=tts, voice_queue=queue)
+
+    asyncio.run(bot.answer_all(voice_interaction(), "質問"))
+
+    assert [text for text, _ in tts.calls] == ["bobの回答", "aliceの回答"]
+    assert [c["max_chars"] for c in gemini.calls] == [120, 120]  # 音声用の文字数
+
+
+def test_askallはクールダウンを1回の質問として数える(personas):
+    bot = askall_bot(personas, ScriptedGemini(["1", "2"]))
+    first, second = fake_interaction(), fake_interaction()
+    second.response.send_message = AsyncMock()
+
+    asyncio.run(bot.answer_all(first, "質問"))
+    asyncio.run(bot.answer_all(second, "質問"))
+
+    # 2 回目は、その回の 1 人目(bob)の cooldown セリフを本人にだけ返す
+    second.response.send_message.assert_awaited_once_with("少し待って", ephemeral=True)
+    second.response.defer.assert_not_awaited()
+
+
+def test_askallの順番は全キャラの並べ替え(personas):
+    bot = CharacterBot(make_settings(), personas, FakeGemini())
+
+    for _ in range(20):
+        order = bot.rng.sample(bot.personas, len(bot.personas))
+        assert sorted(p.id for p in order) == ["alice", "bob"]
+
+
+# ------------------------------------------------------------
+# キャラ同士の会話(/talk)
+# ------------------------------------------------------------
+
+
+def test_talkはキャラが交互に決めた数だけ話す(personas):
+    gemini = ScriptedGemini(["b1", "a1", "b2", "a2"])
+    sender = FakeSender(ok=True)
+    bot = askall_bot(personas, gemini, sender)  # bob → alice の順
+    interaction = fake_interaction()
+
+    asyncio.run(bot.answer_talk(interaction, "休日の過ごし方", 4))
+
+    assert [c["persona"] for c in gemini.calls] == ["bob", "alice", "bob", "alice"]
+    assert [c["turn"] for c in gemini.calls] == [(0, 4), (1, 4), (2, 4), (3, 4)]
+    assert gemini.calls[0]["partners"] == ["テストalice"]  # 自分以外の参加者
+    assert [persona_id for persona_id, _ in sender.sent] == ["bob", "alice", "bob", "alice"]
+    interaction.delete_original_response.assert_awaited_once()
+
+
+def test_talkの各キャラはそれまでの発言を読む(personas):
+    gemini = ScriptedGemini(["b1", "a1", "b2"])
+    bot = askall_bot(personas, gemini)
+
+    asyncio.run(bot.answer_talk(fake_interaction(), "お題", 3))
+
+    assert gemini.calls[0]["transcript"] == []
+    assert gemini.calls[2]["transcript"] == [HistoryLine("テストbob", "b1"), HistoryLine("テストalice", "a1")]
+
+
+def test_talkのお題は1発言目にだけ引用で載せる(personas):
+    sender = FakeSender(ok=True)
+    bot = askall_bot(personas, ScriptedGemini(["b1", "a1"]), sender)
+
+    asyncio.run(bot.answer_talk(fake_interaction(), "休日の過ごし方", 2))
+
+    assert sender.sent[0][1].description == "> 山田さん:お題:休日の過ごし方\n\nb1"
+    assert sender.sent[1][1].description == "a1"
+
+
+def test_talkで1発言の文字数は設定の値(personas):
+    gemini = ScriptedGemini(["b1", "a1"])
+    bot = askall_bot(personas, gemini)
+
+    asyncio.run(bot.answer_talk(fake_interaction(), "お題", 2))
+
+    assert [c["max_chars"] for c in gemini.calls] == [bot.settings.talk.max_chars_per_turn] * 2
+
+
+def test_talkの音声モードでは短いほうの文字数にして順番に読み上げる(personas):
+    tts, queue = FakeTTS(), FakeQueue()
+    gemini = ScriptedGemini(["b1", "a1"])
+    bot = askall_bot(personas, gemini, tts=tts, voice_queue=queue)
+
+    asyncio.run(bot.answer_talk(voice_interaction(), "お題", 2))
+
+    # 設定の 150 文字より、キャラの max_chars_voice(120)のほうが短い
+    assert [c["max_chars"] for c in gemini.calls] == [120, 120]
+    assert [c["voice"] for c in gemini.calls] == [True, True]
+    assert [text for text, _ in tts.calls] == ["b1", "a1"]
+
+
+def test_talkで発言を得られなかったらセリフを送って会話を終える(personas):
+    gemini = ScriptedGemini(["b1", GeminiRateLimited("429"), "使われない"])
+    sender = FakeSender(ok=True)
+    bot = askall_bot(personas, gemini, sender)
+
+    asyncio.run(bot.answer_talk(fake_interaction(), "お題", 4))
+
+    assert len(gemini.calls) == 2  # 3 発言目からは問い合わせない
+    assert sender.sent[1][1].description == "混雑中"  # alice の rate_limited セリフ
+
+
+def test_talkはクールダウンを1回として数える(personas):
+    bot = askall_bot(personas, ScriptedGemini(["b1", "a1"]))
+    first, second = fake_interaction(), fake_interaction()
+    second.response.send_message = AsyncMock()
+
+    asyncio.run(bot.answer_talk(first, "お題", 2))
+    asyncio.run(bot.answer_talk(second, "お題", 2))
+
+    second.response.send_message.assert_awaited_once_with("少し待って", ephemeral=True)
+
+
+def test_talkはキャラが1人だけなら案内して何もしない(personas):
+    gemini = FakeGemini()
+    bot = CharacterBot(make_settings(), personas[:1], gemini, sender=FakeSender())
+    interaction = fake_interaction()
+    interaction.response.send_message = AsyncMock()
+
+    asyncio.run(bot.answer_talk(interaction, "お題", 4))
+
+    assert interaction.response.send_message.call_args.kwargs == {"ephemeral": True}
+    assert gemini.calls == []
+
+
+def test_talkコマンドの引数(personas):
+    bot = CharacterBot(make_settings(dev_guild_id=0), personas, FakeGemini())
+
+    options = bot.tree.get_command("talk").to_dict(bot.tree)["options"]
+
+    topic, turns = options
+    assert topic["name"] == "topic" and topic["required"] is True
+    assert turns["name"] == "turns" and turns["required"] is False  # 省略できる
+    assert turns["min_value"] == 2
+    assert turns["max_value"] == bot.settings.talk.max_turns

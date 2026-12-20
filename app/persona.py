@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Any
 
 # ボット共通のコマンド名。キャラのコマンド名と重なると登録できないので、チェックに使う。
-RESERVED_COMMAND_NAMES = frozenset({"characters", "join", "leave"})
+RESERVED_COMMAND_NAMES = frozenset({"characters", "join", "leave", "history_clear", "askall", "talk"})
+
+# アイコン画像に使える形式(Discord がアイコンにできる画像の形式)
+AVATAR_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 # コマンド名のルール:小文字の英数字・_・- のみ、1〜32 文字
 # (Discord の決まりを、分かりやすさのために少し厳しめにしたもの)
@@ -252,6 +255,9 @@ def _load_one(folder: Path, where: str) -> tuple[Persona | None, list[str]]:
             # フォルダの外のファイルを指せないように、ファイル名だけを許す
             if Path(avatar).name != avatar or avatar in (".", ".."):
                 r.add(f'avatar "{avatar}" にはフォルダ名を含めず、ファイル名だけを書いてください')
+            elif Path(avatar).suffix.lower() not in AVATAR_SUFFIXES:
+                # キャラの名前とアイコンで送るとき、Discord がアイコンにできる形式だけを使える
+                r.add(f'avatar "{avatar}" は使えない形式です({"・".join(AVATAR_SUFFIXES)} のどれかにしてください)')
             elif not (folder / avatar).is_file():
                 r.add(f'avatar に書いたファイル "{avatar}" が {folder.parent.name}/{folder.name}/ にありません')
             else:

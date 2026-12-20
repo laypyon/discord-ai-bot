@@ -4,8 +4,12 @@ Discord とのやり取り(ログイン、スラッシュコマンド)。
 - キャラごとの質問コマンド(/ask_○○)を、persona.toml の内容から自動で作って登録する。
 - /characters で、話せるキャラの一覧を表示する。
 - /join でボイスチャンネルに参加し、/leave で退出する。
+- /history_clear で「会話の区切り」を置き、それより前のメッセージを履歴として読まないようにする。
+- /askall で、1 つの質問に全キャラが答える(順番は毎回ランダム。後のキャラは前のキャラの回答を読む)。
+- /talk で、お題についてキャラ同士が交互に話す(話し始めるキャラは毎回ランダム)。
 
 質問には Gemini で作った回答を、キャラの名前・色の Embed で返す。
+送り主はキャラの名前とアイコンにする(Webhook を使う。webhook_sender.py)。使えないときはボット本体の名前で送る。
 Gemini が使えないときは、キャラのセリフ(persona.toml の [messages])で返す。
 ボイスチャンネルにいるときは「音声モード」:短めに答えさせ、キャラの声で読み上げる。
 
@@ -18,19 +22,22 @@ Gemini が使えないときは、キャラのセリフ(persona.toml の [messag
 # (あの書き方をすると型が文字列のまま扱われ、設定の値を見つけられなくなる)
 
 import logging
+import random
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import Optional
 
 import discord
 from discord import app_commands
 
 from app.config import Settings
 from app.gemini_client import GeminiClient, GeminiError, GeminiRateLimited
-from app.history import HistoryLine, fetch_history, format_question_quote
+from app.history import CLEAR_MARKER_TITLE, HistoryLine, fetch_history, format_question_quote
 from app.persona import Persona
 from app.tts import TTSUnavailable, VoicevoxClient, clean_for_speech
 from app.voice_queue import VoiceQueue
+from app.webhook_sender import WebhookSender
 
 log = logging.getLogger(__name__)
 
@@ -46,14 +53,17 @@ NO_MENTIONS = discord.AllowedMentions.none()
 # ------------------------------------------------------------
 
 
-def build_answer_body(asker_name: str, question: str, answer: str) -> str:
+def build_answer_body(asker_name: str, question: str | None, answer: str) -> str:
     """
     Embed の本文(質問の引用 + 空行 + 回答)を作る。
     スラッシュコマンドの質問文はチャンネルの履歴に残らないので、回答に載せておく
     (履歴を読むときは、history.py がここから質問を取り出す)。
+    question が None なら回答だけにする(/askall の 2 人目から。質問は 1 人目の回答に載っているため)。
     Embed の本文は 4096 文字までなので、入りきらないときは質問の引用のほうを短くする
     (回答はキャラの言葉なので、できるだけ削らない)。
     """
+    if question is None:
+        return answer[:EMBED_DESCRIPTION_MAX]
     separator = "\n\n"
     quote = format_question_quote(asker_name, question)
     room = EMBED_DESCRIPTION_MAX - len(answer) - len(separator)
@@ -76,15 +86,18 @@ def avatar_attachment_name(persona: Persona) -> str | None:
 def build_answer_embed(
     persona: Persona,
     asker_name: str,
-    question: str,
+    question: str | None,
     answer: str,
     credit: str | None = None,
     notice: str | None = None,
+    show_author: bool = True,
 ) -> tuple[discord.Embed, discord.File | None]:
     """
     キャラの回答の Embed を作る。
     credit … 読み上げたときのクレジット(フッターに表示する)
     notice … 読み上げできなかったときのキャラのセリフ(本文とは別の欄に表示する)
+    show_author … 名前欄にキャラの表示名とアイコンを出すか。
+                  キャラの名前とアイコンで送る(Webhook)ときは、送り主の欄に同じものが出るので出さない
     戻り値:(Embed, アイコン画像の添付ファイル または None)
     """
     embed = discord.Embed(
@@ -93,18 +106,31 @@ def build_answer_embed(
     )
     file = None
     attachment_name = avatar_attachment_name(persona)
-    if persona.avatar_path is not None and attachment_name is not None:
-        # アイコン画像はパソコンの中のファイルなので、メッセージに添付して、その添付ファイルを参照する
-        file = discord.File(persona.avatar_path, filename=attachment_name)
-        embed.set_author(name=persona.display_name, icon_url=f"attachment://{attachment_name}")
-    else:
-        embed.set_author(name=persona.display_name)
+    if show_author:
+        if persona.avatar_path is not None and attachment_name is not None:
+            # アイコン画像はパソコンの中のファイルなので、メッセージに添付して、その添付ファイルを参照する
+            file = discord.File(persona.avatar_path, filename=attachment_name)
+            embed.set_author(name=persona.display_name, icon_url=f"attachment://{attachment_name}")
+        else:
+            embed.set_author(name=persona.display_name)
     if notice:
         # 本文とは別の欄に出す(本文に混ぜると、履歴を読むときに回答の一部として扱われてしまうため)
         embed.add_field(name="読み上げ", value=notice, inline=False)
     if credit:
         embed.set_footer(text=credit)
     return embed, file
+
+
+def build_clear_marker_embed() -> discord.Embed:
+    """
+    /history_clear で置く「会話の区切り」の Embed。
+    キャラの言葉ではない(ボットの機能の案内)ので、コードに書いてよい文言。
+    履歴を読むとき、このタイトルで区切りを見分ける(history.py の CLEAR_MARKER_TITLE)。
+    """
+    return discord.Embed(
+        title=CLEAR_MARKER_TITLE,
+        description="ここから新しい会話です。これより前のメッセージは、キャラが会話の流れとして読まなくなります(メッセージは消えていません)。",
+    )
 
 
 def build_characters_embed(personas: list[Persona]) -> discord.Embed:
@@ -167,8 +193,9 @@ class CharacterBot(discord.Client):
         gemini: GeminiClient,
         tts: VoicevoxClient | None = None,
         voice_queue: VoiceQueue | None = None,
+        sender: WebhookSender | None = None,
     ) -> None:
-        """tts と voice_queue はテストで偽物を差し込むためのもの。普段は指定しない。"""
+        """tts・voice_queue・sender はテストで偽物を差し込むためのもの。普段は指定しない。"""
         intents = discord.Intents.default()
         # 段階 4 で、チャンネルの過去のメッセージの本文を読むために必要。
         # Developer Portal の「MESSAGE CONTENT INTENT」も ON にしておく(OFF だと起動時にエラーになる)
@@ -180,7 +207,10 @@ class CharacterBot(discord.Client):
         self.gemini = gemini
         self.tts = tts if tts is not None else VoicevoxClient(settings.voicevox)
         self.voice_queue = voice_queue if voice_queue is not None else VoiceQueue()
+        self.sender = sender if sender is not None else WebhookSender()
         self.cooldown = UserCooldown(settings.limits.user_cooldown_seconds)
+        # /askall の順番を決めるための乱数(テストでは順番を決め打ちにするため差し替える)
+        self.rng = random.Random()
         # スラッシュコマンドをまとめて管理する入れ物
         self.tree = app_commands.CommandTree(self)
         self._add_commands()
@@ -201,6 +231,9 @@ class CharacterBot(discord.Client):
         self.tree.add_command(self._make_characters_command(), guild=guild)
         self.tree.add_command(self._make_join_command(), guild=guild)
         self.tree.add_command(self._make_leave_command(), guild=guild)
+        self.tree.add_command(self._make_history_clear_command(), guild=guild)
+        self.tree.add_command(self._make_askall_command(), guild=guild)
+        self.tree.add_command(self._make_talk_command(), guild=guild)
         for persona in self.personas:
             self.tree.add_command(self._make_ask_command(persona), guild=guild)
 
@@ -236,6 +269,54 @@ class CharacterBot(discord.Client):
             name="leave",
             description="ボイスチャンネルから退出します",
             callback=leave,
+        )
+
+    def _make_history_clear_command(self) -> app_commands.Command:
+        async def history_clear(interaction: discord.Interaction) -> None:
+            await self.clear_history(interaction)
+
+        return app_commands.Command(
+            name="history_clear",
+            description="会話の区切りを置き、それより前のメッセージをキャラが読まないようにします",
+            callback=history_clear,
+        )
+
+    def _make_askall_command(self) -> app_commands.Command:
+        max_chars = self.settings.limits.max_question_chars
+
+        @app_commands.describe(question=f"聞きたいこと({max_chars} 文字まで)")
+        async def askall(
+            interaction: discord.Interaction,
+            question: app_commands.Range[str, 1, max_chars],
+        ) -> None:
+            await self.answer_all(interaction, question)
+
+        return app_commands.Command(
+            name="askall",
+            description="全キャラが順番に答えます(順番は毎回ランダム。後のキャラは前の回答を踏まえます)",
+            callback=askall,
+        )
+
+    def _make_talk_command(self) -> app_commands.Command:
+        max_chars = self.settings.limits.max_question_chars
+        talk_settings = self.settings.talk
+
+        @app_commands.describe(
+            topic=f"話してほしいお題({max_chars} 文字まで)",
+            turns=f"発言の数(2〜{talk_settings.max_turns})。省略すると {talk_settings.default_turns}",
+        )
+        async def talk(
+            interaction: discord.Interaction,
+            topic: app_commands.Range[str, 1, max_chars],
+            # Optional … 省略できる引数。省略したときは None になる
+            turns: Optional[app_commands.Range[int, 2, talk_settings.max_turns]] = None,
+        ) -> None:
+            await self.answer_talk(interaction, topic, turns or talk_settings.default_turns)
+
+        return app_commands.Command(
+            name="talk",
+            description="お題について、キャラ同士が交互に話します(話し始めるキャラは毎回ランダム)",
+            callback=talk,
         )
 
     def _make_ask_command(self, persona: Persona) -> app_commands.Command:
@@ -287,21 +368,173 @@ class CharacterBot(discord.Client):
         voice_mode = is_in_voice(guild)
         max_chars = persona.max_chars_voice if voice_mode else persona.max_chars_text
 
-        history = await self.read_history(interaction.channel)
-        answer_text = await self.make_answer(
+        history = await self.read_history(interaction.channel, guild)
+        answer_text, _ = await self.make_answer(
             persona, asker_name, question, history, max_chars=max_chars, voice=voice_mode
         )
+        credit, notice = await self.speak_if_in_voice(guild, persona, answer_text, voice_mode)
+        if await self.send_answer(interaction, persona, asker_name, question, answer_text, credit, notice):
+            log.info("/%s の返事を送りました(質問者 ID: %s)", persona.command_name, interaction.user.id)
 
-        credit = notice = None
-        if voice_mode:
-            # 読み上げるのはキャラの回答だけ(Embed の本文ではなく、回答の文字列をそのまま使う。質問の引用は読まない)
-            spoken = await self.speak(guild, persona, answer_text)
-            if spoken is True:
-                credit = persona.voice.credit_name
-            elif spoken is False:
-                notice = persona.messages.tts_unavailable
+    async def answer_all(self, interaction: discord.Interaction, question: str) -> None:
+        """
+        /askall:全キャラが 1 人ずつ答える。どんなエラーが起きてもボットは落とさない。
+        - 順番は毎回ランダム(決まった順番にしないため)。
+        - 2 人目からは、同じ質問に先に答えたキャラの回答を読んで答える。
+        - Gemini への問い合わせはキャラの人数分になるが、クールダウンは 1 回の質問として数える。
+        """
+        order = self.rng.sample(self.personas, len(self.personas))
+        if not self.cooldown.try_start(interaction.user.id):
+            # 待ってもらうセリフも、その回の 1 人目のキャラに言わせる(キャラの言葉はコードに書かないため)
+            log.info("/askall:クールダウン中なので、キャラの cooldown セリフで返します(質問者 ID: %s)", interaction.user.id)
+            try:
+                await interaction.response.send_message(order[0].messages.cooldown, ephemeral=True)
+            except discord.HTTPException:
+                log.exception("/askall のクールダウンのセリフを送れませんでした")
+            return
+
+        try:
+            await interaction.response.defer(thinking=True)
+        except discord.HTTPException:
+            log.exception("/askall の「考え中」表示を出せませんでした")
+            return
+
+        asker_name = interaction.user.display_name
+        guild = interaction.guild
+        voice_mode = is_in_voice(guild)
+        history = await self.read_history(interaction.channel, guild)
+        log.info("/askall:%s の順で答えます", " → ".join(p.display_name for p in order))
+
+        others: list[HistoryLine] = []  # 先に答えたキャラの回答(先に答えた順)
+        for index, persona in enumerate(order):
+            first = index == 0
+            max_chars = persona.max_chars_voice if voice_mode else persona.max_chars_text
+            answer_text, ok = await self.make_answer(
+                persona, asker_name, question, history,
+                max_chars=max_chars, voice=voice_mode, others=list(others),
+            )
+            credit, notice = await self.speak_if_in_voice(guild, persona, answer_text, voice_mode)
+            # 質問の引用は 1 人目の回答にだけ載せる(履歴を読むとき、同じ質問が何度も出てこないように)
+            await self.send_answer(
+                interaction, persona, asker_name, question if first else None, answer_text,
+                credit, notice, remove_thinking=first,
+            )
+            if ok:
+                # 回答を得られなかったときのセリフは、ほかのキャラには渡さない(質問への回答ではないため)
+                others.append(HistoryLine(persona.display_name, answer_text))
+        log.info("/askall の返事を送りました(質問者 ID: %s)", interaction.user.id)
+
+    async def answer_talk(self, interaction: discord.Interaction, topic: str, turns: int) -> None:
+        """
+        /talk:お題について、キャラ同士が交互に話す。どんなエラーが起きてもボットは落とさない。
+        - 話す順番は、毎回ランダムに並べたキャラを順にくり返す(2 人なら A → B → A → B)。
+        - 各キャラは、このお題でのそれまでの発言を読んで、自分の番の発言を 1 つする。
+        - 途中で Gemini の回答を得られなかったら、そのキャラのセリフを送って会話を終える
+          (利用制限・混雑のときは、続けても同じように失敗することが多いため)。
+        - Gemini への問い合わせは発言の数だけになるが、クールダウンは 1 回として数える。
+        """
+        if len(self.personas) < 2:
+            # キャラの言葉ではない(ボットの機能の案内)ので、コードに書いてよい文言
+            await interaction.response.send_message("/talk は、キャラが 2 人以上いるときに使えます。", ephemeral=True)
+            return
+
+        order = self.rng.sample(self.personas, len(self.personas))
+        if not self.cooldown.try_start(interaction.user.id):
+            log.info("/talk:クールダウン中なので、キャラの cooldown セリフで返します(使った人の ID: %s)", interaction.user.id)
+            try:
+                await interaction.response.send_message(order[0].messages.cooldown, ephemeral=True)
+            except discord.HTTPException:
+                log.exception("/talk のクールダウンのセリフを送れませんでした")
+            return
+
+        try:
+            await interaction.response.defer(thinking=True)
+        except discord.HTTPException:
+            log.exception("/talk の「考え中」表示を出せませんでした")
+            return
+
+        requester = interaction.user.display_name
+        guild = interaction.guild
+        voice_mode = is_in_voice(guild)
+        history = await self.read_history(interaction.channel, guild)
+        log.info("/talk:%s の順で、%d 発言話します", " → ".join(p.display_name for p in order), turns)
+
+        transcript: list[HistoryLine] = []  # このお題でのそれまでの発言(古い順)
+        for index in range(turns):
+            persona = order[index % len(order)]
+            partners = [p.display_name for p in order if p is not persona]
+            max_chars = self.settings.talk.max_chars_per_turn
+            if voice_mode:
+                max_chars = min(max_chars, persona.max_chars_voice)
+            line, ok = await self._ask_or_line(
+                persona,
+                self.gemini.talk(
+                    persona, requester, topic, partners,
+                    max_chars=max_chars, turn_index=index, total_turns=turns,
+                    history=history, transcript=list(transcript), voice=voice_mode,
+                ),
+            )
+            credit, notice = await self.speak_if_in_voice(guild, persona, line, voice_mode)
+            first = index == 0
+            # お題は 1 発言目にだけ、質問と同じ形の引用で載せる(履歴を読むとき、お題として読めるように)
+            await self.send_answer(
+                interaction, persona, requester, f"お題:{topic}" if first else None, line,
+                credit, notice, remove_thinking=first,
+            )
+            if not ok:
+                log.info("/talk:%s の発言を得られなかったので、会話をここで終えます(%d / %d 発言)",
+                         persona.display_name, index + 1, turns)
+                break
+            transcript.append(HistoryLine(persona.display_name, line))
+        log.info("/talk の会話を送りました(使った人の ID: %s)", interaction.user.id)
+
+    async def speak_if_in_voice(
+        self, guild: discord.Guild | None, persona: Persona, text: str, voice_mode: bool
+    ) -> tuple[str | None, str | None]:
+        """
+        音声モードなら読み上げる。戻り値:(クレジット, 読み上げできなかったときのセリフ)。
+        読み上げるのはキャラの回答だけ(Embed の本文ではなく、回答の文字列をそのまま使う。質問の引用は読まない)。
+        """
+        if not voice_mode:
+            return None, None
+        spoken = await self.speak(guild, persona, text)
+        if spoken is True:
+            return persona.voice.credit_name, None
+        if spoken is False:
+            return None, persona.messages.tts_unavailable
+        return None, None
+
+    async def send_answer(
+        self,
+        interaction: discord.Interaction,
+        persona: Persona,
+        asker_name: str,
+        question: str | None,
+        answer_text: str,
+        credit: str | None,
+        notice: str | None,
+        remove_thinking: bool = True,
+    ) -> bool:
+        """
+        回答を送る。送れたら True。
+        まずキャラの名前とアイコン(Webhook)で送り、送れたら「考え中」の表示を消す
+        (remove_thinking=False なら消さない。/askall の 2 人目からは、もう消してあるため)。
+        Webhook を使えないときは、ボット本体の名前で送る(1 通目は「考え中」の表示が回答に置き換わる)。
+        """
+        embed, _ = build_answer_embed(
+            persona, asker_name, question, answer_text, credit=credit, notice=notice, show_author=False
+        )
+        if await self.sender.send(interaction.channel, interaction.guild, persona, embed):
+            if not remove_thinking:
+                return True
+            try:
+                await interaction.delete_original_response()
+            except discord.HTTPException:
+                # 回答は送れているので、「考え中」が残るだけ。ボットは止めない
+                log.warning("/%s の「考え中」の表示を消せませんでした", persona.command_name)
+            return True
+
         embed, file = build_answer_embed(persona, asker_name, question, answer_text, credit=credit, notice=notice)
-
         try:
             if file is not None:
                 await interaction.followup.send(embed=embed, file=file, allowed_mentions=NO_MENTIONS)
@@ -309,19 +542,22 @@ class CharacterBot(discord.Client):
                 await interaction.followup.send(embed=embed, allowed_mentions=NO_MENTIONS)
         except discord.HTTPException:
             log.exception("/%s の回答を Discord に送れませんでした", persona.command_name)
-            return
-        log.info("/%s の返事を送りました(質問者 ID: %s)", persona.command_name, interaction.user.id)
+            return False
+        return True
 
-    async def read_history(self, channel: object) -> list[HistoryLine]:
+    async def read_history(self, channel: object, guild: discord.Guild | None = None) -> list[HistoryLine]:
         """チャンネルの直近のメッセージを読む。どんなエラーでも、履歴なし(空のリスト)にして続ける。"""
         if self.user is None:
             return []
         try:
+            # キャラの名前とアイコンで送った回答は、このボットの送信口(Webhook)から届いたもので見分ける
+            webhook_ids = await self.sender.known_webhook_ids(channel, guild)
             return await fetch_history(
                 channel,
                 bot_user_id=self.user.id,
                 persona_names=[p.display_name for p in self.personas],
                 settings=self.settings.history,
+                webhook_ids=webhook_ids,
             )
         except Exception:
             log.exception("履歴を読む途中で想定外のエラーが起きたため、履歴なしで答えます")
@@ -335,27 +571,54 @@ class CharacterBot(discord.Client):
         history: list[HistoryLine],
         max_chars: int,
         voice: bool = False,
-    ) -> str:
+        others: list[HistoryLine] | None = None,
+    ) -> tuple[str, bool]:
         """
         Gemini に回答を作らせる。失敗したときは、キャラのセリフを返す。
         (利用制限・混雑なら rate_limited、それ以外は error)
+        戻り値:(回答またはセリフ, Gemini の回答を得られたか)
+        """
+        kwargs = {"max_chars": max_chars, "history": history, "voice": voice}
+        if others:
+            kwargs["others"] = others
+        return await self._ask_or_line(persona, self.gemini.ask(persona, asker_name, question, **kwargs))
+
+    async def _ask_or_line(self, persona: Persona, request: Awaitable[str]) -> tuple[str, bool]:
+        """
+        Gemini への問い合わせ(request)を待ち、回答を返す。失敗したときは、キャラのセリフを返す。
+        (利用制限・混雑なら rate_limited、それ以外は error)
+        戻り値:(回答またはセリフ, Gemini の回答を得られたか)
         """
         try:
-            answer = await self.gemini.ask(
-                persona, asker_name, question, max_chars=max_chars, history=history, voice=voice
-            )
+            answer = await request
         except GeminiRateLimited:
-            log.info("/%s:回答を得られなかったので、キャラの rate_limited セリフで返します", persona.command_name)
-            return persona.messages.rate_limited
+            log.info("%s:回答を得られなかったので、キャラの rate_limited セリフで返します", persona.display_name)
+            return persona.messages.rate_limited, False
         except GeminiError:
-            log.info("/%s:回答を得られなかったので、キャラの error セリフで返します", persona.command_name)
-            return persona.messages.error
+            log.info("%s:回答を得られなかったので、キャラの error セリフで返します", persona.display_name)
+            return persona.messages.error, False
         except Exception:
             # 想定外のエラーでもボットは落とさず、キャラのセリフで返す
-            log.exception("/%s の回答を作る途中で想定外のエラーが起きました", persona.command_name)
-            return persona.messages.error
-        log.info("/%s:Gemini の回答を受け取りました(%d 文字)", persona.command_name, len(answer))
-        return answer
+            log.exception("%s の回答を作る途中で想定外のエラーが起きました", persona.display_name)
+            return persona.messages.error, False
+        log.info("%s:Gemini の回答を受け取りました(%d 文字)", persona.display_name, len(answer))
+        return answer, True
+
+    # --- 会話の区切り ---
+
+    async def clear_history(self, interaction: discord.Interaction) -> None:
+        """
+        /history_clear:チャンネルに「会話の区切り」を置く。
+        メッセージは消さない(人の発言も消えてしまい、元に戻せないため)。
+        区切りは履歴を読むときの目印なので、本人だけでなくチャンネルの全員に見える形で置く。
+        """
+        channel_name = getattr(interaction.channel, "name", "?")
+        try:
+            await interaction.response.send_message(embed=build_clear_marker_embed())
+        except discord.HTTPException:
+            log.exception("チャンネル「%s」に会話の区切りを置けませんでした", channel_name)
+            return
+        log.info("チャンネル「%s」に会話の区切りを置きました(使った人の ID: %s)", channel_name, interaction.user.id)
 
     # --- 読み上げ ---
 

@@ -262,3 +262,107 @@ def test_本命と同じモデルを予備に書いても2回は使わない():
     settings = dataclasses.replace(config.load_settings().gemini, model="a", fallback_models=("a", "b", "b"))
 
     assert settings.models_in_order == ("a", "b")
+
+
+# ------------------------------------------------------------
+# /askall:ほかのキャラの回答
+# ------------------------------------------------------------
+
+
+def test_ほかのキャラの回答は今回の質問の後ろに渡す():
+    from app.gemini_client import build_contents
+    from app.history import HistoryLine
+
+    contents = build_contents([], "山田", "質問", others=[HistoryLine("テストbob", "bobの回答")])
+
+    assert contents == (
+        "# 今回の質問\n[山田] 質問\n\n"
+        "# 同じ質問への、ほかのキャラの回答(先に答えた順)\n[テストbob] bobの回答"
+    )
+
+
+def test_ほかのキャラの回答があるときだけ扱い方のルールを足す(personas_dir, make_persona):
+    from app.gemini_client import build_system_instruction
+    from app.persona import load_personas
+
+    make_persona("alice")
+    alice = load_personas(personas_dir).personas[0]
+
+    assert "同じ質問に先に答えた別の人物" in build_system_instruction(alice, "山田", 100, others=True)
+    assert "同じ質問に先に答えた別の人物" not in build_system_instruction(alice, "山田", 100)
+
+
+# ------------------------------------------------------------
+# /talk:キャラ同士の会話
+# ------------------------------------------------------------
+
+
+def _alice(personas_dir, make_persona):
+    from app.persona import load_personas
+
+    make_persona("alice")
+    return load_personas(personas_dir).personas[0]
+
+
+def test_会話の本文はお題とそれまでの発言と次の話し手():
+    from app.gemini_client import build_talk_contents
+    from app.history import HistoryLine
+
+    contents = build_talk_contents(
+        [HistoryLine("佐藤", "明日は休み")],
+        "山田",
+        "休日の過ごし方",
+        [HistoryLine("テストbob", "私は読書かな")],
+        "テストalice",
+    )
+
+    assert contents == (
+        "# これまでの会話(古い順)\n[佐藤] 明日は休み\n\n"
+        "# お題\n[山田] 休日の過ごし方\n\n"
+        "# このお題での会話(古い順)\n[テストbob] 私は読書かな\n\n"
+        "# 次は [テストalice] の発言"
+    )
+
+
+def test_最初の発言では話を切り出させ最後の発言では締めくくらせる(personas_dir, make_persona):
+    from app.gemini_client import build_talk_instruction
+
+    alice = _alice(personas_dir, make_persona)
+
+    first = build_talk_instruction(alice, "山田", ["テストbob"], 100, turn_index=0, total_turns=4)
+    middle = build_talk_instruction(alice, "山田", ["テストbob"], 100, turn_index=1, total_turns=4)
+    last = build_talk_instruction(alice, "山田", ["テストbob"], 100, turn_index=3, total_turns=4)
+
+    assert "話を切り出す" in first and "締めくくる" not in first
+    assert "話を切り出す" not in middle and "締めくくる" not in middle
+    assert "締めくくる" in last
+    # 参加者・二人称・文字数・自分の発言の見分け方を伝える
+    assert "テストbob と、山田 さんが出したお題について会話している" in middle
+    assert "「あなた」と呼ぶこと" in middle
+    assert "100 文字以内" in middle
+    assert "[テストalice] の発言は、自分の発言" in middle
+
+
+def test_会話でも読み上げ向けのルールを足せる(personas_dir, make_persona):
+    from app.gemini_client import build_talk_instruction
+
+    alice = _alice(personas_dir, make_persona)
+
+    assert "読み上げ" in build_talk_instruction(alice, "山田", ["b"], 100, 1, 4, voice=True)
+    assert "読み上げ" not in build_talk_instruction(alice, "山田", ["b"], 100, 1, 4)
+
+
+def test_talkは最大文字数に収めた発言を返す(persona):
+    from app.history import HistoryLine
+
+    client, generate = make_client(returns=response_with_text("あ" * 50))
+
+    text = asyncio.run(
+        client.talk(persona, "山田", "お題", ["テストbob"], max_chars=10, turn_index=0, total_turns=2,
+                    transcript=[HistoryLine("テストbob", "やあ")])
+    )
+
+    assert len(text) <= 10
+    contents = generate.call_args.kwargs["contents"]
+    assert "# このお題での会話(古い順)\n[テストbob] やあ" in contents
+    assert contents.endswith("の発言")

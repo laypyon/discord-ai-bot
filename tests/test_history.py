@@ -16,6 +16,7 @@ import pytest
 from app.config import HistorySettings
 from app.gemini_client import build_contents, build_system_instruction
 from app.history import (
+    CLEAR_MARKER_TITLE,
     UNKNOWN_BOT_LABEL,
     HistoryLine,
     fetch_history,
@@ -39,9 +40,11 @@ def message(
     system: bool = False,
     loading: bool = False,
     attachments: list | None = None,
+    webhook_id: int | None = None,
 ) -> SimpleNamespace:
     """Discord のメッセージの偽物(履歴の処理で使う部分だけ)。"""
     m = SimpleNamespace(
+        webhook_id=webhook_id,
         author=SimpleNamespace(id=author_id, display_name=name),
         content=content,
         clean_content=content,
@@ -129,6 +132,61 @@ def test_キャラの回答は質問と回答の2行になる():
 
     # クレジット(フッター)は含まない
     assert lines == [HistoryLine("山田", "傘はいる？"), HistoryLine("テストalice", "持っていくべきです。")]
+
+
+# キャラの名前とアイコンで送った回答(このボットの送信口 = Webhook から届いたもの)
+OUR_WEBHOOK_ID = 555
+
+
+def webhook_answer(sender_name: str, asker: str, question: str, answer: str, webhook_id: int = OUR_WEBHOOK_ID):
+    """送信口から送った回答の偽物。送り主の名前がキャラの表示名で、Embed には名前欄がない。"""
+    embed = discord.Embed(description=format_question_quote(asker, question) + "\n\n" + answer)
+    return message(author_id=webhook_id, name=sender_name, embeds=[embed], webhook_id=webhook_id)
+
+
+def test_送信口から送った回答は送り主の名前でキャラを見分ける():
+    m = webhook_answer("テストbob", "山田", "傘はいる？", "いらぬ。")
+
+    lines = message_to_lines(m, BOT_ID, PERSONA_NAMES, 300, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [HistoryLine("山田", "傘はいる？"), HistoryLine("テストbob", "いらぬ。")]
+
+
+def test_送信口から送った回答で今いないキャラはボットとして扱う():
+    m = webhook_answer("消えたキャラ", "山田", "質問", "回答")
+
+    lines = message_to_lines(m, BOT_ID, PERSONA_NAMES, 300, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [HistoryLine("山田", "質問"), HistoryLine(UNKNOWN_BOT_LABEL, "回答")]
+
+
+def test_ほかの送信口のメッセージはキャラの発言として扱わない():
+    # 別の連携アプリの送信口が、たまたまキャラと同じ名前で送ってきても、キャラの発言にはしない
+    m = webhook_answer("テストbob", "山田", "質問", "回答", webhook_id=777)
+    m.content = m.clean_content = "お知らせです"
+
+    lines = message_to_lines(m, BOT_ID, PERSONA_NAMES, 300, webhook_ids={OUR_WEBHOOK_ID})
+
+    assert lines == [HistoryLine("テストbob", "お知らせです")]  # 人の発言と同じ扱い(本文だけ)
+
+
+def test_履歴を読むとき送信口のIDを使って見分ける():
+    channel = FakeChannel(
+        [
+            webhook_answer("テストalice", "山田", "明日の予定は？", "会議です。"),
+            message(name="佐藤", content="明日は雨らしいよ"),
+        ]
+    )
+
+    lines = asyncio.run(
+        fetch_history(channel, BOT_ID, PERSONA_NAMES, settings(), webhook_ids={OUR_WEBHOOK_ID})
+    )
+
+    assert lines == [
+        HistoryLine("佐藤", "明日は雨らしいよ"),
+        HistoryLine("山田", "明日の予定は？"),
+        HistoryLine("テストalice", "会議です。"),
+    ]
 
 
 def test_今いないキャラの回答はボットとして扱う():
@@ -269,3 +327,58 @@ def test_共通ルールに自分の表示名が入る(personas_dir, make_person
     alice = load_personas(personas_dir).personas[0]
 
     assert "[テストalice] の発言は、自分の過去の発言" in build_system_instruction(alice, "山田", 100)
+
+
+# ------------------------------------------------------------
+# 会話の区切り(/history_clear)
+# ------------------------------------------------------------
+
+
+def clear_marker(author_id: int = BOT_ID) -> SimpleNamespace:
+    """/history_clear で置いた区切りの偽物。"""
+    return message(author_id=author_id, name="ボット", embeds=[discord.Embed(title=CLEAR_MARKER_TITLE, description="案内")])
+
+
+def test_区切りより前のメッセージは読まない():
+    channel = FakeChannel(  # 新しい順
+        [
+            message(name="山田", content="新しい話題"),
+            clear_marker(),
+            message(name="佐藤", content="古い話題"),
+            bot_answer("テストalice", "山田", "古い質問", "古い回答"),
+        ]
+    )
+
+    assert fetch(channel) == [HistoryLine("山田", "新しい話題")]
+
+
+def test_区切りの直後は履歴なし():
+    channel = FakeChannel([clear_marker(), message(name="佐藤", content="古い話題")])
+
+    assert fetch(channel) == []
+
+
+def test_区切りが2つあれば新しいほうで止まる():
+    channel = FakeChannel(
+        [
+            message(name="山田", content="いちばん新しい"),
+            clear_marker(),
+            message(name="佐藤", content="あいだ"),
+            clear_marker(),
+            message(name="鈴木", content="いちばん古い"),
+        ]
+    )
+
+    assert fetch(channel) == [HistoryLine("山田", "いちばん新しい")]
+
+
+def test_ボット以外が同じタイトルで送っても区切りにしない():
+    channel = FakeChannel(
+        [
+            message(name="山田", content="新しい話題"),
+            clear_marker(author_id=1),  # 別のボットや人が、同じタイトルの Embed を送ってきた
+            message(name="佐藤", content="古い話題"),
+        ]
+    )
+
+    assert HistoryLine("佐藤", "古い話題") in fetch(channel)

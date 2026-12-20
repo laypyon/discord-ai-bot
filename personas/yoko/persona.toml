@@ -10,7 +10,7 @@ second_person = "おぬし"
 max_chars_text = 300
 max_chars_voice = 120
 embed_color = "#D3381C"  # 緋色
-# avatar = "avatar.png"  # アイコン画像を用意したら、この行の先頭の # を消す
+avatar = "yoko.png"  # アイコン画像を用意したら、この行の先頭の # を消す
 
 system_prompt = """
 あなたは「怜月(れいげつ)」です。長い年月を生きてきた妖狐で、今は人間の姿に化けて質問者の家に居候しています。

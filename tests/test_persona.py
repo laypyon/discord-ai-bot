@@ -326,3 +326,41 @@ def test_ひな形をコピーするとそのまま読み込める(personas_dir)
     result = load_personas(personas_dir)
 
     assert [p.id for p in result.personas] == [template_id]
+
+
+def test_アイコンにできない形式の画像はエラー(personas_dir, make_persona):
+    folder = make_persona("alice", change={"avatar": "avatar.bmp"})
+    (folder / "avatar.bmp").write_bytes(b"dummy")
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert 'avatar "avatar.bmp" は使えない形式です' in problems[0]
+
+
+def test_アイコン画像の拡張子は大文字でもよい(personas_dir, make_persona):
+    folder = make_persona("alice", change={"avatar": "avatar.JPG"})
+    (folder / "avatar.JPG").write_bytes(b"dummy")
+
+    assert load_personas(personas_dir).personas[0].avatar_path == folder / "avatar.JPG"
+
+
+def test_共通コマンドと同じコマンド名はエラー_history_clear(personas_dir, make_persona):
+    make_persona("alice", change={"command_name": "history_clear"})
+
+    problems = problems_of(personas_dir)
+
+    assert len(problems) == 1
+    assert "history_clear" in problems[0]
+
+
+def test_共通コマンドと同じコマンド名はエラー_askall(personas_dir, make_persona):
+    make_persona("alice", change={"command_name": "askall"})
+
+    assert "askall" in problems_of(personas_dir)[0]
+
+
+def test_共通コマンドと同じコマンド名はエラー_talk(personas_dir, make_persona):
+    make_persona("alice", change={"command_name": "talk"})
+
+    assert "talk" in problems_of(personas_dir)[0]

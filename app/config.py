@@ -160,6 +160,19 @@ class LogsSettings:
 
 
 @dataclass(frozen=True)
+class TalkSettings:
+    """/talk(キャラ同士の会話)の設定。"""
+
+    default_turns: int  # 回数を指定しなかったときの発言の数
+    max_turns: int  # 指定できる発言の数の上限(Gemini への問い合わせが発言の数だけ増えるため)
+    max_chars_per_turn: int  # 1 発言の最大文字数
+
+
+# /talk の発言の数として設定できる上限(大きすぎると、1 回で無料枠を使い切るため)
+TALK_TURNS_LIMIT = 20
+
+
+@dataclass(frozen=True)
 class Settings:
     bot: BotSettings
     history: HistorySettings
@@ -167,6 +180,7 @@ class Settings:
     voicevox: VoicevoxSettings
     limits: LimitsSettings
     logs: LogsSettings
+    talk: TalkSettings
 
 
 def _type_name(value: Any) -> str:
@@ -290,6 +304,7 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
     voicevox = r.section("voicevox")
     limits = r.section("limits")
     logs = r.section("logs")
+    talk = r.section("talk")
 
     values: dict[str, Any] = {}
     if bot is not None:
@@ -329,6 +344,20 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
 
     if logs is not None:
         values["keep_days"] = r.integer(logs, "logs", "keep_days", minimum=1)
+    if talk is not None:
+        # 会話なので 2 発言以上(1 発言だと、ただの回答と同じになるため)
+        values["max_turns"] = r.integer(talk, "talk", "max_turns", minimum=2, maximum=TALK_TURNS_LIMIT)
+        values["default_turns"] = r.integer(talk, "talk", "default_turns", minimum=2, maximum=TALK_TURNS_LIMIT)
+        values["max_chars_per_turn"] = r.integer(talk, "talk", "max_chars_per_turn", minimum=1)
+        if (
+            values["max_turns"] is not None
+            and values["default_turns"] is not None
+            and values["default_turns"] > values["max_turns"]
+        ):
+            r.problems.append(
+                f'settings.toml: [talk] の "default_turns"({values["default_turns"]})は '
+                f'"max_turns"({values["max_turns"]})以下にしてください'
+            )
 
     if r.problems:
         raise ConfigError(r.problems)
@@ -357,4 +386,9 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
             max_question_chars=values["max_question_chars"],
         ),
         logs=LogsSettings(keep_days=values["keep_days"]),
+        talk=TalkSettings(
+            default_turns=values["default_turns"],
+            max_turns=values["max_turns"],
+            max_chars_per_turn=values["max_chars_per_turn"],
+        ),
     )

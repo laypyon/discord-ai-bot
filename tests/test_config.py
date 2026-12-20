@@ -169,3 +169,35 @@ def test_ログを残す日数は1日以上(tmp_path: Path):
         load_settings(path)
 
     assert excinfo.value.problems == ['settings.toml: [logs] の "keep_days" は 1 以上にしてください(今は 0)']
+
+
+# ------------------------------------------------------------
+# [talk](/talk の設定)
+# ------------------------------------------------------------
+
+
+def test_talkの設定を読み込める():
+    talk = load_settings().talk
+
+    assert talk.default_turns <= talk.max_turns
+    assert talk.default_turns >= 2
+
+
+def test_talkの初期値が上限を超えたらエラー(tmp_path):
+    path = _write_settings(tmp_path, "default_turns = 4", "default_turns = 10")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert excinfo.value.problems == [
+        'settings.toml: [talk] の "default_turns"(10)は "max_turns"(6)以下にしてください'
+    ]
+
+
+def test_talkの発言の数は2以上(tmp_path):
+    path = _write_settings(tmp_path, "max_turns = 6", "max_turns = 1")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert 'settings.toml: [talk] の "max_turns" は 2 以上にしてください(今は 1)' in excinfo.value.problems
