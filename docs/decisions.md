@@ -88,6 +88,7 @@
 | 72 | 開発用サーバーの ID を `settings.toml` の `dev_guild_id` から `.env` の `DEV_GUILD_ID`(任意、空なら全サーバー向け)に移す。`settings.toml` に古い項目が残っていたら、移す案内を出して止める | 2026-12-20、ユーザーの判断(.env に移す/Git に入れない個人用設定ファイルを新設 から前者)。GitHub のリポジトリを公開するため。既存の .env の読み込みを使え、変更が小さい。ID は秘密ではないが、エラー文・repr には出さない |
 | 73 | Git の履歴を書き換え、過去のコミットの `settings.toml` のサーバー ID を 0 に置き換えて GitHub に強制 push する | 2026-12-20、ユーザーの判断(履歴の書き換え/新しいリポジトリに作り直す/今のファイルだけ直す から前者)。コミットの流れは残す。公開前に行う。実施後、手元の控え(`refs/original`)と reflog も消して `git gc` で掃除した(ユーザーの依頼) |
 | 74 | GitHub のリポジトリ `laypyon/discord-ai-bot` を公開(public)にする | 2026-12-20、ユーザーの依頼。公開の前に、GitHub 上の履歴にサーバー ID が残っていないことを確認した。フォーク・プルリクエストはなかった |
+| 75 | 予備のモデルに `gemini-helium` と `gemini-3.5-flash-lite` を足し、`fallback_models = ["gemini-3.6-flash", "gemini-helium", "gemini-3.5-flash-lite"]` にする。コードは変えない。**決定 #43 の検討を実施** | 2026-12-20、ユーザーの依頼(利用制限にすぐ引っかかるため)。公式(aistudio.google.com/docs の models・choosing-a-model・pricing、Google Cloud の各モデルのガイド)で確認:どちらも無料枠あり・thinking_level に `low` を使える。3.5 Flash-Lite は安定版(引退は 2027-07-21 以降)。Helium は 2026-12-18 公開で、Google Cloud では一般提供(AI Studio のページに安定版かどうかの表記はない)。順番は Claude の判断:性能の高いモデルを先に試し、軽量版を最後にする。全部失敗すると最長 120 秒待つ |
 
 ## 作業上の注意
 
