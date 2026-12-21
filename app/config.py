@@ -179,6 +179,9 @@ THINKING_LEVELS = tuple(
 @dataclass(frozen=True)
 class LogsSettings:
     keep_days: int
+    # 読み上げた文と、VOICEVOX が読んだ読み方(カタカナ)をログに出すか。
+    # 読み間違いを見つけるためのもの。回答の本文がログに残るので、ふだんはオフ
+    log_readings: bool
 
 
 @dataclass(frozen=True)
@@ -297,6 +300,15 @@ class _SettingsReader:
             return None
         return value.strip()
 
+    def boolean(self, table: dict[str, Any], section: str, key: str) -> bool | None:
+        value = self._get(table, section, key)
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            self._add(f'[{section}] の "{key}" は true か false で書いてください(今は {_type_name(value)})')
+            return None
+        return value
+
     def text_list(self, table: dict[str, Any], section: str, key: str) -> tuple[str, ...] | None:
         value = self._get(table, section, key)
         if value is None:
@@ -373,6 +385,7 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
 
     if logs is not None:
         values["keep_days"] = r.integer(logs, "logs", "keep_days", minimum=1)
+        values["log_readings"] = r.boolean(logs, "logs", "log_readings")
     if talk is not None:
         # 会話なので 2 発言以上(1 発言だと、ただの回答と同じになるため)
         values["max_turns"] = r.integer(talk, "talk", "max_turns", minimum=2, maximum=TALK_TURNS_LIMIT)
@@ -413,7 +426,7 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> Settings:
             user_cooldown_seconds=values["cooldown"],
             max_question_chars=values["max_question_chars"],
         ),
-        logs=LogsSettings(keep_days=values["keep_days"]),
+        logs=LogsSettings(keep_days=values["keep_days"], log_readings=values["log_readings"]),
         talk=TalkSettings(
             default_turns=values["default_turns"],
             max_turns=values["max_turns"],

@@ -168,7 +168,7 @@ Discord に「アプリケーションが応答しませんでした」と表示
 | `[gemini]` | `model`、`fallback_models`、`thinking_level`、`timeout_seconds`、`busy_skip_seconds`、`rate_limited_skip_seconds` | 使うモデル、予備のモデル、考える深さ、待ち時間(モデル 1 つあたり)、調子の悪いモデルを飛ばす秒数 |
 | `[voicevox]` | `url`、`timeout_seconds` | VOICEVOX の場所と待ち時間 |
 | `[limits]` | `user_cooldown_seconds`、`max_question_chars` | 連続質問の間隔(10 秒)、質問の最大文字数(500) |
-| `[logs]` | `keep_days` | ログを残す日数(14 日) |
+| `[logs]` | `keep_days`、`log_readings` | ログを残す日数(14 日)、読み上げの読み方をログに出すか(`false`) |
 | `[talk]` | `default_turns`、`max_turns`、`max_chars_per_turn` | `/talk` の発言の数の初期値(4)と上限(6)、1 発言の最大文字数(150) |
 
 ## キャラの追加・変更
@@ -218,6 +218,23 @@ python -m app.voice_preview hisyo --play               # 作ったあと、順�
 
 音声ファイルは `logs/voice_preview/<キャラ ID>/` に、`01_normal.wav` のような名前で保存されます。
 persona.toml の値を変えたら、もう一度実行すると聞き比べられます(前回のファイルは消えます)。
+VOICEVOX が実際にどう読んだか(カタカナ)も、ファイルごとに「読み方:」として表示されます。
+
+### 読み間違いを見つける
+
+VOICEVOX が言葉を読み間違えることがあります。次の 2 つの方法で、実際の読み方(カタカナ)を確かめられます。
+
+- **好きな文で確かめる**:`python -m app.voice_preview hisyo "確かめたい文" --emotion normal` を実行すると、読み方が表示されます。
+- **ボットの読み上げを記録する**:`settings.toml` の `[logs]` で `log_readings = true` にして起動し直すと、読み上げるたびに次のような行がログに出ます。
+
+  ```
+  読み方 神崎 玲(普通):「辛いカレーを食べた。」→ ツライ カレーヲ タベタ
+  ```
+
+  「」の中は元の文、→ の後が VOICEVOX の読み方です(空白は読みのまとまりの区切り、「、」は息つぎ、「？」は問いかけの上がり調子)。
+  回答の本文がログに残るので、調べ終わったら `false` に戻してください。
+
+読み間違いを見つけたら、persona.toml の `[readings]` に正しい読み方を書くと直せます(「キャラの追加・変更」を参照)。
 
 ## ログ
 
@@ -226,6 +243,7 @@ persona.toml の値を変えたら、もう一度実行すると聞き比べら�
 - 日付が変わると新しいファイルに切り替わり、古いものは `bot.log.2026-12-20` のような名前で残ります。
 - `settings.toml` の `keep_days`(14 日)より古いものは、自動で消えます。
 - トークン・API キー・質問や回答の本文は、ログに出しません。
+  - ただし `settings.toml` の `[logs]` `log_readings` を `true` にしたときだけ、読み上げた文と読み方をログに出します(下の「読み間違いを見つける」)。
 
 うまく動かないときは、`WARNING` や `ERROR` の行を見ると原因の手がかりになります。
 

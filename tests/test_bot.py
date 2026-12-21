@@ -27,6 +27,7 @@ from app.bot import (
 from app.gemini_client import GeminiError, GeminiRateLimited
 from app.history import HistoryLine
 from app.persona import Sentence, load_personas
+from app.tts import Synthesis
 
 
 def as_speech(answer):
@@ -136,13 +137,14 @@ def personas(personas_dir, make_persona):
     return load_personas(personas_dir).personas
 
 
-def make_settings(dev_guild_id: int = 0, max_question_chars: int = 500) -> config.Settings:
+def make_settings(dev_guild_id: int = 0, max_question_chars: int = 500, log_readings: bool = False) -> config.Settings:
     """本物の settings.toml を読み、一部の値だけ差し替えた設定を作る。"""
     settings = config.load_settings()
     return dataclasses.replace(
         settings,
         bot=dataclasses.replace(settings.bot, dev_guild_id=dev_guild_id),
         limits=dataclasses.replace(settings.limits, max_question_chars=max_question_chars),
+        logs=dataclasses.replace(settings.logs, log_readings=log_readings),
     )
 
 
@@ -334,14 +336,14 @@ class FakeTTS:
         self.calls: list[tuple[str, int]] = []
         self.adjustments: list = []  # 声の調整(感情ごと)
 
-    async def synthesize(self, text: str, speaker_id: int, adjustment=None) -> bytes:
+    async def synthesize(self, text: str, speaker_id: int, adjustment=None) -> Synthesis:
         self.calls.append((text, speaker_id))
         self.adjustments.append(adjustment)
         if not self.available:
             from app.tts import TTSUnavailable
 
             raise TTSUnavailable("テスト")
-        return b"WAV"
+        return Synthesis(audio=b"WAV", reading=f"ヨミ({text})")
 
     async def close(self) -> None:
         pass
@@ -970,6 +972,34 @@ def test_読み上げは文ごとにその感情の声で_感情名は読まな�
     assert tts.calls == [("高さは3776mです。", 1), ("登ってみたいですね。", 2)]
     assert tts.adjustments[1].speed == 1.1
     assert queue.items == [b"WAV", b"WAV"]
+
+
+def test_設定がオンなら読み上げた文と読み方をログに出す(personas, caplog):
+    bot = CharacterBot(make_settings(log_readings=True), personas, FakeGemini(), tts=FakeTTS(), voice_queue=FakeQueue())
+    # 読み方の置き換え([readings])があっても、ログには元の文を出す(どの言葉を読み違えたか見つけやすいように)
+    bot.readings = {"3776m": "さんぜんななひゃくななじゅうろくメートル"}
+
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(bot.speak_speech(MagicMock(), personas[0], TWO_SENTENCES)) is True
+
+    persona = personas[0]
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("読み方 ")]
+    assert lines == [
+        f"読み方 {persona.display_name}({persona.emotion('normal').label}):"
+        "「高さは3776mです。」→ ヨミ(高さはさんぜんななひゃくななじゅうろくメートルです。)",
+        f"読み方 {persona.display_name}({persona.emotion('joy').label}):「登ってみたいですね。」→ ヨミ(登ってみたいですね。)",
+    ]
+
+
+def test_設定がオフなら読み方をログに出さない(personas, caplog):
+    bot = CharacterBot(make_settings(log_readings=False), personas, FakeGemini(), tts=FakeTTS(), voice_queue=FakeQueue())
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(bot.speak_speech(MagicMock(), personas[0], TWO_SENTENCES))
+
+    # 回答の本文がログに残らないように
+    assert "読み方" not in caplog.text
+    assert "3776m" not in caplog.text
 
 
 def test_途中の文で読み上げできなければ1文も並べない(personas):

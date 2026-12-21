@@ -244,3 +244,19 @@ def test_settingsにdev_guild_idが残っていたらenvへの移動を案内す
 def test_本物のsettings_tomlにサーバーIDを書かない():
     # 公開リポジトリにサーバー ID が載らないようにするため(.env の DEV_GUILD_ID に書く)
     assert load_settings(config.SETTINGS_PATH).bot.dev_guild_id == 0
+
+
+def test_読み方をログに出す設定はtrueかfalse(tmp_path: Path):
+    path = _write_settings(tmp_path, "log_readings = false", 'log_readings = "yes"')
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(path)
+
+    assert excinfo.value.problems == [
+        'settings.toml: [logs] の "log_readings" は true か false で書いてください(今は 文字列)'
+    ]
+
+
+def test_読み方をログに出す設定は初期値でオフ():
+    # 回答の本文がログに残らないよう、配布する settings.toml ではオフにしておく
+    assert load_settings().logs.log_readings is False

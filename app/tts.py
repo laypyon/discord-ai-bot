@@ -10,6 +10,7 @@ VOICEVOX のアプリを起動しておくと、settings.toml の url(初期値 
 
 1 と 2 の間で、感情に合わせて設計図の「高さ・速さ・抑揚・音量・前後の間」を調整する
 (VoiceAdjustment。値は persona.toml の [emotions.○○] に書く)。
+設計図には VOICEVOX がどう読むか(カタカナ)も入っているので、音声と一緒に返す(読み間違いを見つけるため)。
 
 VOICEVOX が起動していない・エラーのときは TTSUnavailable を出す。
 キャラのセリフ(tts_unavailable)に置き換えるのは bot.py の役目。
@@ -135,6 +136,38 @@ def apply_adjustment(query: dict[str, Any], adjustment: VoiceAdjustment, rng: ra
 
 
 # ------------------------------------------------------------
+# VOICEVOX が読んだ読み方
+# ------------------------------------------------------------
+
+
+def reading_of(query: dict[str, Any]) -> str:
+    """
+    VOICEVOX の設計図(audio_query の結果)から、実際の読み方をカタカナで取り出す。
+    読み間違いを見つけるため(ログや試聴ツールに出す)。
+    設計図は「アクセント句」(ひと続きに読むまとまり)に分かれていて、句ごとに音(モーラ)のカタカナが入っている。
+    句の区切りは空白、句の後の間(息つぎ)は「、」、問いかけの上がり調子は「？」で表す。
+    例:「辛いカレーを食べた、本当？」→「ツライ カレーヲ タベタ、 ホントー？」
+    """
+    parts = []
+    for phrase in query.get("accent_phrases", []):
+        part = "".join(mora.get("text", "") for mora in phrase.get("moras", []))
+        if phrase.get("is_interrogative"):
+            part += "？"
+        if phrase.get("pause_mora"):
+            part += "、"
+        parts.append(part)
+    return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class Synthesis:
+    """音声合成の結果。"""
+
+    audio: bytes  # 音声(WAV 形式のデータ)
+    reading: str  # VOICEVOX が読んだ読み方(カタカナ。reading_of を参照)
+
+
+# ------------------------------------------------------------
 # VOICEVOX とのやり取り
 # ------------------------------------------------------------
 
@@ -158,10 +191,10 @@ class VoicevoxClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
-    async def synthesize(self, text: str, speaker_id: int, adjustment: VoiceAdjustment = NO_ADJUSTMENT) -> bytes:
+    async def synthesize(self, text: str, speaker_id: int, adjustment: VoiceAdjustment = NO_ADJUSTMENT) -> Synthesis:
         """
-        文章を音声(WAV 形式のデータ)にする。adjustment で声を調整する(感情に合わせるため)。
-        使えないときは TTSUnavailable を出す。
+        文章を音声(WAV 形式のデータ)にし、VOICEVOX が読んだ読み方と一緒に返す。
+        adjustment で声を調整する(感情に合わせるため)。使えないときは TTSUnavailable を出す。
         """
         session = self._get_session()
         params = {"speaker": str(speaker_id)}
@@ -169,10 +202,12 @@ class VoicevoxClient:
             async with session.post("/audio_query", params={**params, "text": text}) as response:
                 response.raise_for_status()
                 query = await response.json()
+            # 読み方は声の調整の前に取り出す(調整は高さや速さだけで、読み方は変えないが、念のため)
+            reading = reading_of(query)
             apply_adjustment(query, adjustment)
             async with session.post("/synthesis", params=params, json=query) as response:
                 response.raise_for_status()
-                return await response.read()
+                return Synthesis(audio=await response.read(), reading=reading)
         except aiohttp.ClientConnectorError as e:
             log.warning("VOICEVOX(%s)に接続できません。VOICEVOX のアプリが起動しているか確認してください", self.settings.url)
             raise TTSUnavailable("接続できない") from e

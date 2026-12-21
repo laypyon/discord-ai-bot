@@ -722,16 +722,20 @@ class CharacterBot(discord.Client):
         """
         audios: list[bytes] = []
         for sentence in speech:
-            text = apply_readings(clean_for_speech(sentence.text), self.readings)
+            original = clean_for_speech(sentence.text)
+            text = apply_readings(original, self.readings)
             if not text:
                 continue
             emotion = persona.emotion(sentence.emotion)
             try:
-                audios.append(
-                    await self.tts.synthesize(text, persona.speaker_id_for(emotion), adjustment=emotion.adjustment)
-                )
+                result = await self.tts.synthesize(text, persona.speaker_id_for(emotion), adjustment=emotion.adjustment)
             except TTSUnavailable:
                 return False
+            audios.append(result.audio)
+            if self.settings.logs.log_readings:
+                # 読み間違いを見つけるため、元の文(読み方を置き換える前)と、VOICEVOX が読んだ読み方を並べて出す。
+                # 回答の本文がログに残るので、settings.toml の log_readings を true にしたときだけ
+                log.info("読み方 %s(%s):「%s」→ %s", persona.display_name, emotion.label, original, result.reading)
         if not audios:
             log.info("/%s:読み上げる文字がないので、読み上げを飛ばします", persona.command_name)
             return None

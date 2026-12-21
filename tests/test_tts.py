@@ -15,7 +15,15 @@ import pytest
 from aiohttp import web
 
 from app.config import VoicevoxSettings
-from app.tts import TTSUnavailable, VoiceAdjustment, VoicevoxClient, apply_adjustment, apply_readings, clean_for_speech
+from app.tts import (
+    TTSUnavailable,
+    VoiceAdjustment,
+    VoicevoxClient,
+    apply_adjustment,
+    apply_readings,
+    clean_for_speech,
+    reading_of,
+)
 from app.voice_queue import VoiceQueue
 
 # ------------------------------------------------------------
@@ -52,17 +60,40 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-async def with_fake_voicevox(test, *, fail_synthesis: bool = False, bodies: list | None = None):
+def mora(text: str, pitch: float = 5.0) -> dict:
+    """設計図の音(モーラ)1 つ。本物には子音・母音・長さも入るが、テストに要るものだけ。"""
+    return {"text": text, "pitch": pitch}
+
+
+# 「辛いカレーを食べた、本当？」の設計図のアクセント句(本物の VOICEVOX の形をまねたもの)
+SAMPLE_ACCENT_PHRASES = [
+    {"moras": [mora("ツ"), mora("ラ"), mora("イ")], "accent": 2, "pause_mora": None, "is_interrogative": False},
+    {"moras": [mora("カ"), mora("レ"), mora("ー"), mora("ヲ")], "accent": 1, "pause_mora": None, "is_interrogative": False},
+    {"moras": [mora("タ"), mora("ベ"), mora("タ")], "accent": 2, "pause_mora": mora("、", 0.0), "is_interrogative": False},
+    {"moras": [mora("ホ"), mora("ン"), mora("ト"), mora("ー")], "accent": 1, "pause_mora": None, "is_interrogative": True},
+]
+
+
+async def with_fake_voicevox(
+    test, *, fail_synthesis: bool = False, bodies: list | None = None, accent_phrases: list | None = None
+):
     """
     偽の VOICEVOX を起動して test(client, 受け取った問い合わせの記録) を実行する。
     bodies を渡すと、/synthesis に届いた設計図(audio_query の結果を調整したもの)をそこにためる。
+    accent_phrases を渡すと、設計図のアクセント句(読み方)をそれにする。
     """
     received: list[tuple[str, dict]] = []
 
     async def audio_query(request: web.Request) -> web.Response:
         received.append(("audio_query", dict(request.query)))
         return web.json_response(
-            {"accent_phrases": [], "speedScale": 1.0, "pitchScale": 0.0, "prePhonemeLength": 0.1, "postPhonemeLength": 0.1}
+            {
+                "accent_phrases": accent_phrases or [],
+                "speedScale": 1.0,
+                "pitchScale": 0.0,
+                "prePhonemeLength": 0.1,
+                "postPhonemeLength": 0.1,
+            }
         )
 
     async def synthesis(request: web.Request) -> web.Response:
@@ -94,14 +125,33 @@ async def with_fake_voicevox(test, *, fail_synthesis: bool = False, bodies: list
 
 def test_文章を音声にできる():
     async def test(client, received):
-        audio = await client.synthesize("こんにちは", speaker_id=3)
-        assert audio == b"RIFF....WAVE"
+        result = await client.synthesize("こんにちは", speaker_id=3)
+        assert result.audio == b"RIFF....WAVE"
         assert received == [
             ("audio_query", {"speaker": "3", "text": "こんにちは"}),
             ("synthesis", {"speaker": "3"}),
         ]
 
     asyncio.run(with_fake_voicevox(test))
+
+
+def test_VOICEVOXが読んだ読み方も返す():
+    async def test(client, received):
+        result = await client.synthesize("辛いカレーを食べた、本当？", speaker_id=3, adjustment=VoiceAdjustment(jitter=0.05))
+        # 声の震え(jitter)で高さを揺らしても、読み方は変わらない
+        assert result.reading == "ツライ カレーヲ タベタ、 ホントー？"
+
+    asyncio.run(with_fake_voicevox(test, accent_phrases=SAMPLE_ACCENT_PHRASES))
+
+
+def test_読み方の取り出し():
+    assert reading_of({"accent_phrases": SAMPLE_ACCENT_PHRASES}) == "ツライ カレーヲ タベタ、 ホントー？"
+
+
+def test_読み方が入っていない設計図なら空():
+    # 記号だけの文などで、アクセント句がないとき
+    assert reading_of({"accent_phrases": []}) == ""
+    assert reading_of({}) == ""
 
 
 def test_調整しなければ設計図はそのまま届く():

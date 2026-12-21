@@ -10,6 +10,7 @@ VOICEVOX のアプリを起動してから、プロジェクト直下で次の�
     python -m app.voice_preview hisyo --play                 … 作ったあと、順に再生する(Mac の afplay を使う)
 
 音声は logs/voice_preview/<キャラID>/<番号>_<感情ID>.wav に保存します(logs/ は Git に入りません)。
+VOICEVOX がどう読んだか(カタカナ)も画面に出すので、好きな文の読み間違いを確かめるのにも使えます。
 """
 
 from __future__ import annotations
@@ -78,14 +79,16 @@ async def _make_files(args: argparse.Namespace) -> int:
         for number, emotion in enumerate(emotions, start=1):
             speaker_id = persona.speaker_id_for(emotion)
             try:
-                audio = await tts.synthesize(apply_readings(args.text, readings), speaker_id, adjustment=emotion.adjustment)
+                result = await tts.synthesize(apply_readings(args.text, readings), speaker_id, adjustment=emotion.adjustment)
             except TTSUnavailable:
                 print("VOICEVOX で音声を作れませんでした。VOICEVOX のアプリが起動しているか確認してください。")
                 return 1
             path = out_dir / f"{number:02d}_{emotion.id}.wav"
-            path.write_bytes(audio)
+            path.write_bytes(result.audio)
             files.append((emotion, path))
             print(f"  {emotion.label}({emotion.id}、話者 ID {speaker_id}):{path.relative_to(config.PROJECT_ROOT)}")
+            # VOICEVOX が実際にどう読んだか(読み間違いを見つけるため。ふつうは声を変えても同じ読み方になる)
+            print(f"    読み方:{result.reading}")
     finally:
         await tts.close()
 
